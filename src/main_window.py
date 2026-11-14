@@ -1142,17 +1142,98 @@ class MainWindow(QMainWindow):
         tab.setLayout(layout)
         return tab
     
-    def create_settings_tab(self) -> QWidget:
-        """Create settings tab"""
-        tab = QWidget()
-        tab.setStyleSheet(
-            """
+    def _style_light_controls(self, tab: QWidget) -> None:
+        """Use matching light controls in Settings and Unity Clients on either OS theme."""
+        # Match the application's light tab surface even when Windows supplies
+        # a dark palette. Native checkbox indicators also inherit these roles.
+        palette = tab.palette()
+        for role, color in (
+            (QPalette.ColorRole.Window, "#f7f9fc"),
+            (QPalette.ColorRole.WindowText, "#1a2734"),
+            (QPalette.ColorRole.Base, "#ffffff"),
+            (QPalette.ColorRole.AlternateBase, "#edf2f7"),
+            (QPalette.ColorRole.Text, "#1a2734"),
+            (QPalette.ColorRole.Button, "#ffffff"),
+            (QPalette.ColorRole.ButtonText, "#1a2734"),
+            (QPalette.ColorRole.Highlight, "#1565c0"),
+            (QPalette.ColorRole.HighlightedText, "#ffffff"),
+            (QPalette.ColorRole.ToolTipBase, "#ffffff"),
+            (QPalette.ColorRole.ToolTipText, "#1a2734"),
+        ):
+            palette.setColor(role, QColor(color))
+        for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
+            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#526171"))
+        tab.setPalette(palette)
+        tab.setStyleSheet("""
             QWidget {
                 background: #f7f9fc;
                 color: #1a2734;
                 font-family: "Segoe UI";
             }
-            QLabel { background: transparent; }
+            QLabel, QCheckBox { background: transparent; }
+            QCheckBox { spacing: 7px; }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #718096;
+                border-radius: 3px;
+                background: #ffffff;
+            }
+            QCheckBox::indicator:checked {
+                background: #1565c0;
+                border-color: #1565c0;
+                image: url("@CHECKED_ICON@");
+            }
+            QCheckBox::indicator:hover { border-color: #1565c0; }
+            QCheckBox::indicator:disabled { border-color: #a3afbd; }
+            QSpinBox, QComboBox, QLineEdit {
+                background: #ffffff;
+                color: #1a2734;
+                border: 1px solid #b9c4d1;
+                border-radius: 6px;
+                padding: 5px 8px;
+                min-height: 26px;
+            }
+            QSpinBox:hover, QComboBox:hover, QLineEdit:hover { border-color: #8fb3d9; }
+            QSpinBox:focus, QComboBox:focus, QLineEdit:focus { border: 2px solid #1565c0; }
+            QComboBox QAbstractItemView {
+                background: #ffffff;
+                color: #1a2734;
+                selection-background-color: #1565c0;
+                selection-color: #ffffff;
+                border: 1px solid #b9c4d1;
+            }
+            QComboBox QAbstractItemView::item { min-height: 28px; }
+            QPushButton {
+                background: #ffffff;
+                color: #1a2734;
+                border: 1px solid #b9c4d1;
+                border-radius: 6px;
+                padding: 7px 12px;
+                min-height: 24px;
+            }
+            QPushButton:hover { background: #e8f1fc; border-color: #8fb3d9; }
+            QPushButton:pressed { background: #d8e8fa; }
+            QPushButton:focus { border: 2px solid #1565c0; }
+            QPushButton:disabled, QSpinBox:disabled, QComboBox:disabled, QLineEdit:disabled {
+                background: #edf1f5;
+                color: #526171;
+                border-color: #c7d0db;
+            }
+            QCheckBox:disabled { color: #526171; }
+            QToolTip {
+                background: #ffffff;
+                color: #1a2734;
+                border: 1px solid #b9c4d1;
+            }
+        """.replace("@CHECKED_ICON@",
+            self._resource_path(os.path.join("resource", "checkbox_checked.png")).replace("\\", "/")))
+
+    def create_settings_tab(self) -> QWidget:
+        """Create settings tab"""
+        tab = QWidget()
+        self._style_light_controls(tab)
+        tab.setStyleSheet(tab.styleSheet() + """
             QLabel#SettingsTitle {
                 font-size: 24px;
                 font-weight: 700;
@@ -1172,25 +1253,7 @@ class MainWindow(QMainWindow):
                 border: 1px solid #d3dce7;
                 border-radius: 12px;
             }
-            QSpinBox, QComboBox, QLineEdit {
-                background: #ffffff;
-                color: #1a2734;
-                border: 1px solid #b9c4d1;
-                border-radius: 8px;
-                padding: 4px 8px;
-                min-height: 26px;
-            }
-            QSpinBox:hover, QComboBox:hover, QLineEdit:hover {
-                border: 1px solid #8fb3d9;
-            }
-            QSpinBox:focus, QComboBox:focus, QLineEdit:focus {
-                border: 1px solid #5aa2e3;
-            }
-            QCheckBox {
-                color: #1a2734;
-            }
-            """
-        )
+        """)
         layout = QVBoxLayout()
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(14)
@@ -1459,90 +1522,7 @@ class MainWindow(QMainWindow):
 
     def create_unity_clients_tab(self):
         tab = QWidget()
-        # Match the application's light tab surface even when Windows supplies
-        # a dark palette. Native checkbox indicators also inherit these roles.
-        palette = tab.palette()
-        for role, color in (
-            (QPalette.ColorRole.Window, "#f7f9fc"),
-            (QPalette.ColorRole.WindowText, "#1a2734"),
-            (QPalette.ColorRole.Base, "#ffffff"),
-            (QPalette.ColorRole.AlternateBase, "#edf2f7"),
-            (QPalette.ColorRole.Text, "#1a2734"),
-            (QPalette.ColorRole.Button, "#ffffff"),
-            (QPalette.ColorRole.ButtonText, "#1a2734"),
-            (QPalette.ColorRole.Highlight, "#1565c0"),
-            (QPalette.ColorRole.HighlightedText, "#ffffff"),
-            (QPalette.ColorRole.ToolTipBase, "#ffffff"),
-            (QPalette.ColorRole.ToolTipText, "#1a2734"),
-        ):
-            palette.setColor(role, QColor(color))
-        for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
-            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#526171"))
-        tab.setPalette(palette)
-        tab.setStyleSheet("""
-            QWidget {
-                background: #f7f9fc;
-                color: #1a2734;
-                font-family: "Segoe UI";
-            }
-            QLabel, QCheckBox { background: transparent; }
-            QCheckBox { spacing: 7px; }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-                border: 1px solid #718096;
-                border-radius: 3px;
-                background: #ffffff;
-            }
-            QCheckBox::indicator:checked {
-                background: #1565c0;
-                border-color: #1565c0;
-                image: url("@UNITY_CHECKED_ICON@");
-            }
-            QCheckBox::indicator:hover { border-color: #1565c0; }
-            QCheckBox::indicator:disabled { border-color: #a3afbd; }
-            QComboBox {
-                background: #ffffff;
-                color: #1a2734;
-                border: 1px solid #b9c4d1;
-                border-radius: 6px;
-                padding: 5px 8px;
-                min-height: 26px;
-            }
-            QComboBox:hover { border-color: #8fb3d9; }
-            QComboBox:focus { border: 2px solid #1565c0; }
-            QComboBox QAbstractItemView {
-                background: #ffffff;
-                color: #1a2734;
-                selection-background-color: #1565c0;
-                selection-color: #ffffff;
-                border: 1px solid #b9c4d1;
-            }
-            QComboBox QAbstractItemView::item { min-height: 28px; }
-            QPushButton {
-                background: #ffffff;
-                color: #1a2734;
-                border: 1px solid #b9c4d1;
-                border-radius: 6px;
-                padding: 7px 12px;
-                min-height: 24px;
-            }
-            QPushButton:hover { background: #e8f1fc; border-color: #8fb3d9; }
-            QPushButton:pressed { background: #d8e8fa; }
-            QPushButton:focus { border: 2px solid #1565c0; }
-            QPushButton:disabled, QComboBox:disabled {
-                background: #edf1f5;
-                color: #526171;
-                border-color: #c7d0db;
-            }
-            QCheckBox:disabled { color: #526171; }
-            QToolTip {
-                background: #ffffff;
-                color: #1a2734;
-                border: 1px solid #b9c4d1;
-            }
-        """.replace("@UNITY_CHECKED_ICON@",
-            self._resource_path(os.path.join("resource", "checkbox_checked.png")).replace("\\", "/")))
+        self._style_light_controls(tab)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(14)
