@@ -11,8 +11,18 @@ import os
 import win32gui
 import win32ui
 import win32con
+import win32api
+from functools import lru_cache
 from src.logger import AppLogger
 from src.constants import UNIFORM_COLOR_THRESHOLD, MIN_REGION_SIZE, IMAGE_CONFIDENCE_MIN, IMAGE_CONFIDENCE_MAX
+
+
+@lru_cache(maxsize=96)
+def _load_template(path, modified_at, size):
+    """Reuse decoded images until the underlying file changes."""
+    with open(path, 'rb') as source:
+        encoded = np.frombuffer(source.read(), dtype=np.uint8)
+    return cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
 
 
 class ImageMatcher:
@@ -26,6 +36,37 @@ class ImageMatcher:
             confidence: Confidence threshold for template matching (0-1)
         """
         self.confidence = confidence
+
+    def capture_match_frame(self, hwnd=None):
+        """Capture once and reuse the frame for multiple templates."""
+        if hwnd is not None:
+            return self._capture_window_image(hwnd)
+        left = win32api.GetSystemMetrics(win32con.SM_XVIRTUALSCREEN)
+        top = win32api.GetSystemMetrics(win32con.SM_YVIRTUALSCREEN)
+        frame = cv2.cvtColor(np.asarray(ImageGrab.grab(all_screens=True)), cv2.COLOR_RGB2BGR)
+        height, width = frame.shape[:2]
+        return frame, (left, top, left + width, top + height)
+
+    def match_in_frame(self, template_path, captured):
+        if captured is None:
+            return None
+        try:
+            path = os.path.abspath(template_path)
+            stat = os.stat(path)
+            template = _load_template(path, stat.st_mtime_ns, stat.st_size)
+        except (OSError, TypeError, ValueError, cv2.error):
+            return None
+        if template is None:
+            return None
+        frame, (left, top, _, _) = captured
+        height, width = template.shape[:2]
+        if height > frame.shape[0] or width > frame.shape[1]:
+            return None
+        result = cv2.matchTemplate(frame, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(result)
+        if score >= self.confidence:
+            return left + x + width // 2, top + y + height // 2
+        return None
     
     def find_image(self, template_path: str) -> Optional[Tuple[int, int]]:
         """
@@ -49,30 +90,7 @@ class ImageMatcher:
             raise FileNotFoundError(f"Template file not found: {template_path}")
         
         try:
-            # Take screenshot
-            screenshot = ImageGrab.grab()
-            screenshot_cv = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
-            
-            # Load template
-            template = cv2.imread(template_path)
-            if template is None:
-                return None
-            
-            # Get dimensions
-            h, w = template.shape[:2]
-            
-            # Template matching
-            result = cv2.matchTemplate(screenshot_cv, template, cv2.TM_CCOEFF_NORMED)
-            min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
-            
-            # Check if confidence threshold is met
-            if max_val >= self.confidence:
-                # Return center of matched region
-                center_x = max_loc[0] + w // 2
-                center_y = max_loc[1] + h // 2
-                return (center_x, center_y)
-            
-            return None
+            return self.match_in_frame(template_path, self.capture_match_frame())
         except Exception as e:
             AppLogger.error(f"Error finding image: {e}")
             return None
@@ -151,26 +169,7 @@ class ImageMatcher:
             raise ValueError(f"hwnd must be positive, got {hwnd}")
         
         try:
-            captured = self._capture_window_image(hwnd)
-            if captured is None:
-                return None
-            
-            window_image, (left, top, _, _) = captured
-            
-            template = cv2.imread(template_path)
-            if template is None:
-                return None
-            
-            th, tw = template.shape[:2]
-            result = cv2.matchTemplate(window_image, template, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(result)
-            
-            if max_val >= self.confidence:
-                center_x = left + max_loc[0] + tw // 2
-                center_y = top + max_loc[1] + th // 2
-                return (center_x, center_y)
-            
-            return None
+            return self.match_in_frame(template_path, self.capture_match_frame(hwnd))
         except Exception as e:
             AppLogger.error(f"Error finding image in window: {e}")
             return None
@@ -196,14 +195,15 @@ class ImageMatcher:
         return False
     
     @staticmethod
-    def capture_region(x1: int, y1: int, x2: int, y2: int, save_path: str) -> bool:
+    def capture_region(x1: int, y1: int, x2: int, y2: int, save_path: str, hwnd=None) -> bool:
         """
-        Capture a rectangular region of the screen
+        Save a region from the same capture source used at match time.
         
         Args:
             x1, y1: Top-left coordinates
             x2, y2: Bottom-right coordinates
             save_path: Path to save the captured image
+            hwnd: Target window, or None for the full desktop
             
         Returns:
             True if capture successful, False otherwise
@@ -215,11 +215,15 @@ class ImageMatcher:
             right = max(x1, x2)
             bottom = max(y1, y2)
             
-            # Clamp to valid screen coordinates (handle negative coords from DPI scaling)
-            left = max(0, left)
-            top = max(0, top)
-            right = max(0, right)
-            bottom = max(0, bottom)
+            captured = ImageMatcher().capture_match_frame(hwnd)
+            if captured is None:
+                AppLogger.error(f"Could not capture image template from target {hwnd}")
+                return False
+            frame, (origin_x, origin_y, frame_right, frame_bottom) = captured
+            left = max(origin_x, left)
+            top = max(origin_y, top)
+            right = min(frame_right, right)
+            bottom = min(frame_bottom, bottom)
             
             width = right - left
             height = bottom - top
@@ -229,19 +233,19 @@ class ImageMatcher:
                 AppLogger.error(f"Invalid region size: {width}x{height}")
                 return False
             
-            # Capture region
-            screenshot = ImageGrab.grab(bbox=(left, top, right, bottom))
-            
-            # Validate captured image is not all uniform (likely error)
-            arr = np.array(screenshot)
+            arr = frame[top - origin_y:bottom - origin_y, left - origin_x:right - origin_x]
             if np.std(arr) < UNIFORM_COLOR_THRESHOLD:  # Too uniform = likely error
                 AppLogger.warning(f"Captured image looks invalid (uniform color)")
             
             # Ensure save directory exists
-            os.makedirs(os.path.dirname(save_path), exist_ok=True)
-            
-            screenshot.save(save_path)
-            AppLogger.info(f"Saved image to: {save_path} (size: {screenshot.size})")
+            os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+            # Encode first so Unicode paths work on Windows as well.
+            ok, encoded = cv2.imencode('.png', arr)
+            if not ok:
+                return False
+            with open(save_path, 'wb') as output:
+                output.write(encoded.tobytes())
+            AppLogger.info(f"Saved image to: {save_path} (size: {width}x{height})")
             return True
             
         except Exception as e:

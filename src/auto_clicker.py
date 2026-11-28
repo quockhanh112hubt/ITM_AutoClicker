@@ -105,6 +105,15 @@ class AutoClicker:
         self.image_matcher = ImageMatcher(confidence=image_confidence)
         self._execution_thread: Optional[threading.Thread] = None
         self._recognition_thread: Optional[threading.Thread] = None
+        self._direct_rows = {}
+        self._direct_ready = None
+        self._direct_lock = threading.Lock()
+        self._direct_wake = threading.Event()
+        self._direct_stop = threading.Event()
+        self._direct_epoch = 0
+        self._direct_last_click = {}
+        self._direct_thread = None
+        self._cycle_had_action = False
         self._on_status_changed: Optional[Callable] = None
         self._on_action_executed: Optional[Callable] = None
         self._on_action_detail_changed: Optional[Callable] = None
@@ -276,6 +285,18 @@ class AutoClicker:
                         raise ValueError("Unsupported Unity action mode")
         
         self.current_script = script
+        actions = script.get_actions()
+        parents = {action.data.get("__parent_runtime_index") for action in actions}
+        # Linked actions stay in the sequence so children still depend on their parent.
+        self._direct_rows = {idx: action for idx, action in enumerate(actions)
+            if action.type == ClickType.IMAGE_DIRECT and idx not in parents
+            and action.data.get("__parent_runtime_index") is None}
+        self._direct_rows = dict(sorted(self._direct_rows.items(), key=lambda row: (
+            int(row[1].data.get("priority_level", 0) or 0) or float("inf"), row[0])))
+        self._direct_stop = threading.Event()
+        self._direct_last_click.clear()
+        self._invalidate_direct_match()
+        self._cycle_had_action = False
         self._terminal_error = ""
         self.is_running = True
         self.is_paused = False
@@ -295,6 +316,10 @@ class AutoClicker:
         self._execution_thread.start()
         self._recognition_thread = threading.Thread(target=self._recognition_loop, daemon=EXECUTION_THREAD_DAEMON)
         self._recognition_thread.start()
+        if self._direct_rows:
+            self._direct_thread = threading.Thread(target=self._scan_direct_loop,
+                args=(self._direct_stop, self._direct_rows), daemon=True)
+            self._direct_thread.start()
     
     def _execute_loop(self) -> None:
         """Main execution loop"""
@@ -308,6 +333,7 @@ class AutoClicker:
             self._notify_status(f"Error: {e}")
         finally:
             self.is_running = False
+            self._direct_stop.set()
             bridge = self._unity_bridge
             if bridge:
                 bridge.close()
@@ -363,6 +389,114 @@ class AutoClicker:
             except Exception:
                 continue
     
+    def _invalidate_direct_match(self):
+        with self._direct_lock:
+            self._direct_epoch += 1
+            self._direct_ready = None
+            self._direct_wake.clear()
+
+    def _direct_can_fire(self, idx, action):
+        cooldown = self._get_action_delay_ms(action)
+        if int(action.data.get("priority_level", 0) or 0) > 0:
+            cooldown = max(cooldown, self.priority_cooldown_ms)
+        return (self.is_running and not self.is_paused
+                and action.data.get("__normal_enabled", True)
+                and self._can_execute_by_limit(idx, action)
+                and time.monotonic() - self._direct_last_click.get(idx, -float("inf")) >= cooldown / 1000)
+
+    def _scan_direct_loop(self, stop, rows):
+        """Only capture and match here. The execution worker owns all input."""
+        ordered_rows = list(rows.items())
+        next_row = 0
+        while not stop.is_set():
+            with self._direct_lock:
+                epoch = self._direct_epoch
+                occupied = self._direct_ready is not None
+            if not occupied and self.is_running and not self.is_paused:
+                frames = {}
+                for offset in range(len(ordered_rows)):
+                    row = (next_row + offset) % len(ordered_rows)
+                    idx, action = ordered_rows[row]
+                    if stop.is_set() or epoch != self._direct_epoch:
+                        break
+                    if not self._direct_can_fire(idx, action):
+                        continue
+                    hwnd = action.data.get("target_hwnd")
+                    path = action.data.get("image_path", "")
+                    try:
+                        hwnd = int(hwnd) if hwnd is not None else None
+                        if hwnd is not None:
+                            ok, error = self._validate_target_window(hwnd)
+                            if not ok:
+                                # Deliver target errors on the execution worker too.
+                                with self._direct_lock:
+                                    if not stop.is_set() and epoch == self._direct_epoch:
+                                        self._direct_ready = (idx, action, time.monotonic(), None, None, error)
+                                        self._direct_wake.set()
+                                break
+                        if hwnd not in frames or time.monotonic() - frames[hwnd][0] > 0.15:
+                            frame = self.image_matcher.capture_match_frame(hwnd)
+                            frames[hwnd] = (time.monotonic(), frame)
+                        _, frame = frames[hwnd]
+                        match = self.image_matcher.match_in_frame(path, frame)
+                    except (ValueError, OSError, cv2.error, win32gui.error) as exc:
+                        AppLogger.debug(f"Image Direct scan failed: {exc}")
+                        continue
+                    if match is not None:
+                        with self._direct_lock:
+                            if not stop.is_set() and epoch == self._direct_epoch and self._direct_can_fire(idx, action):
+                                self._direct_ready = (idx, action, time.monotonic(), frame[1], match, None)
+                                self._direct_wake.set()
+                                # Continue the sweep so a persistent match cannot starve other rows.
+                                next_row = (row + 1) % len(ordered_rows)
+                                break
+                else:
+                    next_row = 0
+            stop.wait(0.01)
+
+    def _dispatch_direct_match(self):
+        if not self._direct_rows or not self._direct_wake.is_set():
+            return
+        with self._direct_lock:
+            ready = self._direct_ready
+            self._direct_ready = None
+            self._direct_wake.clear()
+        if ready is None:
+            return
+        idx, action, ready_at, rect, match, error = ready
+        if time.monotonic() - ready_at > 0.3 or not self._direct_can_fire(idx, action):
+            return
+        hwnd = action.data.get("target_hwnd")
+        if error:
+            ok, current_error = self._validate_target_window(int(hwnd))
+            if not ok:
+                self._stop_due_to_target_error(current_error, action.data.get("target_title", ""))
+            return
+        try:
+            if hwnd is not None and win32gui.IsWindow(int(hwnd)) and win32gui.GetWindowRect(int(hwnd)) != rect:
+                return  # The matched screen coordinates belong to the previous window geometry.
+            if self._direct_can_fire(idx, action) and self._execute_image_direct_click(action, match_pos=match):
+                self._direct_last_click[idx] = time.monotonic()
+                self._action_execution_totals[idx] = self._action_execution_totals.get(idx, 0) + 1
+                self._notify_action_executed(idx)
+        except _BackgroundInputInterrupted:
+            pass
+        except Exception as exc:
+            self._notify_status(self._terminal_error or f"Error executing Image Direct: {exc}")
+        finally:
+            self._invalidate_direct_match()
+
+    def _wait_action_delay(self, deadline, allow_direct):
+        if not allow_direct or not self._direct_rows:
+            return self._sleep_interruptible(deadline - time.monotonic())
+        while self.is_running and not self.is_paused:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            if self._direct_wake.wait(min(0.02, remaining)) and time.monotonic() < deadline:
+                self._dispatch_direct_match()
+        return False
+
     def _execute_once(self) -> None:
         """Execute one action step and keep current index for pause/resume."""
         actions = self.current_script.get_actions() if self.current_script else []
@@ -370,6 +504,9 @@ class AutoClicker:
             time.sleep(0.02)
             return
         if (not self.is_paused) and self.is_running and (not self._pending_runtime_indices):
+            self._dispatch_direct_match()
+            if (not self.is_running) or self.is_paused:
+                return
             self._process_if_triggers(actions)
             if (not self.is_running) or self.is_paused:
                 return
@@ -409,6 +546,8 @@ class AutoClicker:
             return
 
         try:
+            if not from_pending and action_index in self._direct_rows:
+                return
             if not bool(action.data.get("__normal_enabled", True)):
                 self._cycle_executed_by_index[action_index] = False
                 return
@@ -423,12 +562,6 @@ class AutoClicker:
 
             if not self._can_execute_by_limit(action_index, action):
                 self._cycle_executed_by_index[action_index] = False
-                if not self._sleep_interruptible(self._get_action_delay_ms(action) / 1000.0):
-                    return
-                if self.is_paused or (not self.is_running):
-                    return
-                if not from_pending:
-                    self._execute_priority_actions()
                 return
 
             parent_runtime_index = action.data.get("__parent_runtime_index")
@@ -442,6 +575,7 @@ class AutoClicker:
                     return
 
             executed = False
+            started = time.monotonic()
             if action.type == ClickType.POSITION:
                 executed = self._execute_position_click(action)
             elif action.type == ClickType.IMAGE:
@@ -457,18 +591,21 @@ class AutoClicker:
             self._cycle_executed_by_index[action_index] = bool(executed)
 
             if executed:
+                self._cycle_had_action = True
+                if action_index in self._direct_rows:
+                    self._direct_last_click[action_index] = time.monotonic()
+                    self._invalidate_direct_match()
                 self._action_execution_totals[action_index] = int(self._action_execution_totals.get(action_index, 0)) + 1
                 self._notify_action_executed(action_index)
-
-            # Clear cycle results only after the last action in the cycle
-            # has already consumed parent states.
-            if will_wrap_cycle and (not from_pending):
-                self._cycle_executed_by_index.clear()
 
             if (not self.is_running) or self.is_paused:
                 return
 
-            if not self._sleep_interruptible(self._get_action_delay_ms(action) / 1000.0):
+            # For a plain position click the delay is measured between starts.
+            # A hold/drag/key action keeps its full duration plus its delay.
+            base = started if action.type == ClickType.POSITION and str(
+                action.data.get("action_mode", "mouse_click")).lower() == "mouse_click" else time.monotonic()
+            if not self._wait_action_delay(base + self._get_action_delay_ms(action) / 1000.0, not from_pending):
                 return
             if self.is_paused or (not self.is_running):
                 return
@@ -476,13 +613,15 @@ class AutoClicker:
                 self._execute_priority_actions()
         except _BackgroundInputInterrupted:
             self._cycle_executed_by_index[action_index] = False
-            if will_wrap_cycle and (not from_pending):
-                self._cycle_executed_by_index.clear()
         except Exception as e:
             self._cycle_executed_by_index[action_index] = False
-            if will_wrap_cycle and (not from_pending):
-                self._cycle_executed_by_index.clear()
             self._notify_status(f"Error executing action: {e}")
+        finally:
+            if will_wrap_cycle and not from_pending:
+                self._cycle_executed_by_index.clear()
+                if not self._cycle_had_action and not self._direct_wake.is_set():
+                    self._sleep_interruptible(0.01)
+                self._cycle_had_action = False
 
     def _process_if_triggers(self, actions: list[ClickAction]) -> None:
         """Evaluate IF/IF NOT rows by priority and trigger immediate actions."""
@@ -676,6 +815,8 @@ class AutoClicker:
         candidates = []
         for idx, action in enumerate(self.current_script.get_actions()):
             if action.type not in (ClickType.IMAGE, ClickType.IMAGE_DIRECT):
+                continue
+            if idx in self._direct_rows:
                 continue
             if not bool(action.data.get("__normal_enabled", True)):
                 continue
@@ -1032,7 +1173,7 @@ class AutoClicker:
             self._notify_status(f"Image file not found: {image_path}")
             return False
     
-    def _execute_image_direct_click(self, action: ClickAction) -> bool:
+    def _execute_image_direct_click(self, action: ClickAction, match_pos=None) -> bool:
         """Execute direct-image click: click matched image center when detected."""
         image_path = action.data.get('image_path', '')
         action_mode = str(action.data.get('action_mode', 'mouse_click')).lower()
@@ -1058,10 +1199,11 @@ class AutoClicker:
             self._notify_status(f"Image file not found: {image_path}")
             return False
         
-        if target_hwnd is not None:
-            match_pos = self.image_matcher.find_image_in_window(image_path, target_hwnd)
-        else:
-            match_pos = self.image_matcher.find_image(image_path)
+        if match_pos is None:
+            if target_hwnd is not None:
+                match_pos = self.image_matcher.find_image_in_window(image_path, target_hwnd)
+            else:
+                match_pos = self.image_matcher.find_image(image_path)
         
         if not match_pos:
             self._notify_status(f"Image not found: {os.path.basename(image_path)}")
@@ -1907,6 +2049,7 @@ class AutoClicker:
     def pause(self) -> None:
         """Pause execution"""
         self.is_paused = True
+        self._invalidate_direct_match()
         if self._unity_bridge:
             self._unity_bridge.release()
         self._notify_status("Paused")
@@ -1919,6 +2062,8 @@ class AutoClicker:
     def stop(self) -> None:
         """Stop execution"""
         self.is_running = False
+        self._direct_stop.set()
+        self._invalidate_direct_match()
         self.is_paused = False
         if self._unity_bridge:
             self._unity_bridge.release()
@@ -1928,6 +2073,8 @@ class AutoClicker:
             self._execution_thread.join(timeout=ACTION_EXECUTION_THREAD_TIMEOUT)
         if self._recognition_thread:
             self._recognition_thread.join(timeout=ACTION_EXECUTION_THREAD_TIMEOUT)
+        if self._direct_thread:
+            self._direct_thread.join(timeout=ACTION_EXECUTION_THREAD_TIMEOUT)
         if self._unity_bridge and not (self._execution_thread and self._execution_thread.is_alive()):
             self._unity_bridge.close()
             self._unity_bridge = None

@@ -7,7 +7,7 @@
   "auto_check_updates": true,
   "github_repo": "quockhanh112hubt/ITM_AutoClicker",
   "background_mouse_compatibility": false,
-  "unity_virtual_mouse": true,
+  "unity_virtual_mouse": false,
   "unity_profile_id": "auto",
   "allow_experimental_unity_profiles": true,
   "hotkey_end": "end",

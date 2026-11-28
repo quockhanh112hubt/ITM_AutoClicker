@@ -181,8 +181,13 @@ class ImageRecordingManager:
         # Save captured image
         image_path = os.path.join(images_dir, f"image_{self.current_image_num}.png")
         AppLogger.debug(f"Capturing region and saving to: {image_path}")
-        ImageMatcher.capture_region(x1, y1, x2, y2, image_path)
-        AppLogger.debug(f"Image saved successfully")
+        hwnd = self.target_window.hwnd if self.target_window else None
+        if not ImageMatcher.capture_region(x1, y1, x2, y2, image_path, hwnd=hwnd):
+            QMessageBox.warning(self.parent, "Image capture failed",
+                "Could not save a template from the target. Keep the target visible and select the region again.")
+            if self.is_recording:
+                self._show_region_selector()
+            return
         
         # Show confirmation dialog
         self._show_confirmation_dialog(image_path, int(x1), int(y1), int(x2), int(y2))

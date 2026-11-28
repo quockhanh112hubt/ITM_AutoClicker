@@ -7,9 +7,6 @@ from typing import Callable, Optional
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtCore import Qt, QRect, QPoint, pyqtSignal
 from PyQt6.QtGui import QPainter, QPen, QColor, QBrush, QFont
-from PyQt6.QtCore import QTimer
-from PIL import ImageGrab
-import os
 from src.logger import AppLogger
 
 
@@ -193,22 +190,6 @@ class WindowRegionSelector(QWidget):
             AppLogger.debug(f"Window rect (original): ({self.window_x1_orig}, {self.window_y1_orig}, {self.window_x2_orig}, {self.window_y2_orig})")
             AppLogger.debug(f"Selection local: ({x1}, {y1}, {x2}, {y2})")
             AppLogger.debug(f"Selection global: ({global_x1}, {global_y1}, {global_x2}, {global_y2})")
-            
-            # Debug: Save a test screenshot of the entire window
-            if self.window_hwnd is not None:
-                try:
-                    from PIL import ImageGrab
-                    test_window = ImageGrab.grab(
-                        bbox=(self.window_x1_orig, self.window_y1_orig, self.window_x2_orig, self.window_y2_orig)
-                    )
-                    test_window.save("test_window_capture.png")
-                    AppLogger.debug(f"Saved test_window_capture.png - size: {test_window.size}")
-                    
-                    test_region = ImageGrab.grab(bbox=(global_x1, global_y1, global_x2, global_y2))
-                    test_region.save("test_region_capture.png")
-                    AppLogger.debug(f"Saved test_region_capture.png - size: {test_region.size}")
-                except Exception as e:
-                    AppLogger.debug(f"Error saving test images: {e}")
             
             # Close overlay IMMEDIATELY to allow capture
             self.close()
