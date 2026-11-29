@@ -147,7 +147,8 @@ class BackgroundMouseTests(unittest.TestCase):
         action = ClickAction(ClickType.IMAGE_DIRECT, image_path="template.png", target_hwnd=101)
         with patch("src.auto_clicker.os.path.exists", return_value=True), \
              patch.object(self.engine, "_validate_target_window", return_value=(True, "")), \
-             patch.object(self.engine.image_matcher, "find_image_in_window", return_value=(400, 500)), \
+             patch.object(self.engine.image_matcher, "capture_match_frame", return_value=(None, (0, 0, 800, 600))), \
+             patch.object(self.engine.image_matcher, "match_in_frame", return_value=(400, 500)), \
              patch("src.auto_clicker.win32gui.ScreenToClient", return_value=(35, 60)), \
              patch.object(self.engine, "_post_click_client") as click:
             self.assertTrue(self.engine._execute_image_direct_click(action))

@@ -194,6 +194,12 @@ class ImageRecordingManager:
     
     def _show_confirmation_dialog(self, image_path: str, x1: int, y1: int, x2: int, y2: int):
         """Show dialog to confirm captured image"""
+        region_window_center = None
+        if self.target_window and self.region_selector:
+            region_window_center = (
+                (x1 + x2) // 2 - self.region_selector.window_x1_orig,
+                (y1 + y2) // 2 - self.region_selector.window_y1_orig,
+            )
         # Use non-modal dialog so keyboard listener remains active
         dialog = ImageConfirmationDialog(image_path, parent=self.parent)
 
@@ -217,6 +223,7 @@ class ImageRecordingManager:
                     "region_y1": int(y1),
                     "region_x2": int(x2),
                     "region_y2": int(y2),
+                    "region_window_center": region_window_center,
                     "action_mode": "mouse_click",
                     "mouse_button": "left",
                     "target_hwnd": int(self.target_window.hwnd) if self.target_window else None,

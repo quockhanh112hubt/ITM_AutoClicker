@@ -47,7 +47,8 @@ class ImageMatcher:
         height, width = frame.shape[:2]
         return frame, (left, top, left + width, top + height)
 
-    def match_in_frame(self, template_path, captured):
+    def match_in_frame(self, template_path, captured, *, search_centers=()):
+        """Try neighborhoods in screen coordinates before searching the full frame."""
         if captured is None:
             return None
         try:
@@ -60,13 +61,33 @@ class ImageMatcher:
             return None
         frame, (left, top, _, _) = captured
         height, width = template.shape[:2]
-        if height > frame.shape[0] or width > frame.shape[1]:
+        frame_height, frame_width = frame.shape[:2]
+        if height > frame_height or width > frame_width:
             return None
-        result = cv2.matchTemplate(frame, template, cv2.TM_CCOEFF_NORMED)
-        _, score, _, (x, y) = cv2.minMaxLoc(result)
-        if score >= self.confidence:
-            return left + x + width // 2, top + y + height // 2
-        return None
+
+        def match_region(x1, y1, x2, y2):
+            result = cv2.matchTemplate(frame[y1:y2, x1:x2], template, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (x, y) = cv2.minMaxLoc(result)
+            if score >= self.confidence:
+                return left + x1 + x + width // 2, top + y1 + y + height // 2
+            return None
+
+        full = (0, 0, frame_width, frame_height)
+        tried = set()
+        margin = 64
+        for center_x, center_y in search_centers:
+            x = center_x - left - width // 2
+            y = center_y - top - height // 2
+            rect = (max(0, x - margin), max(0, y - margin),
+                    min(frame_width, x + width + margin), min(frame_height, y + height + margin))
+            x1, y1, x2, y2 = rect
+            if rect == full or rect in tried or x2 - x1 < width or y2 - y1 < height:
+                continue
+            tried.add(rect)
+            match = match_region(*rect)
+            if match is not None:
+                return match
+        return match_region(*full)
     
     def find_image(self, template_path: str) -> Optional[Tuple[int, int]]:
         """

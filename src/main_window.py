@@ -2456,6 +2456,7 @@ class MainWindow(QMainWindow):
             region_y1=recorded.get("region_y1"),
             region_x2=recorded.get("region_x2"),
             region_y2=recorded.get("region_y2"),
+            region_window_center=recorded.get("region_window_center"),
             target_hwnd=recorded.get("target_hwnd"),
             target_title=recorded.get("target_title", ""),
             priority_level=1 if is_direct else 0,

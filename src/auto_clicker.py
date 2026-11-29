@@ -112,6 +112,7 @@ class AutoClicker:
         self._direct_stop = threading.Event()
         self._direct_epoch = 0
         self._direct_last_click = {}
+        self._direct_last_match = {}
         self._direct_thread = None
         self._cycle_had_action = False
         self._on_status_changed: Optional[Callable] = None
@@ -295,6 +296,7 @@ class AutoClicker:
             int(row[1].data.get("priority_level", 0) or 0) or float("inf"), row[0])))
         self._direct_stop = threading.Event()
         self._direct_last_click.clear()
+        self._direct_last_match.clear()
         self._invalidate_direct_match()
         self._cycle_had_action = False
         self._terminal_error = ""
@@ -422,7 +424,6 @@ class AutoClicker:
                     if not self._direct_can_fire(idx, action):
                         continue
                     hwnd = action.data.get("target_hwnd")
-                    path = action.data.get("image_path", "")
                     try:
                         hwnd = int(hwnd) if hwnd is not None else None
                         if hwnd is not None:
@@ -438,7 +439,7 @@ class AutoClicker:
                             frame = self.image_matcher.capture_match_frame(hwnd)
                             frames[hwnd] = (time.monotonic(), frame)
                         _, frame = frames[hwnd]
-                        match = self.image_matcher.match_in_frame(path, frame)
+                        match = self._match_image_direct(action, hwnd, frame)
                     except (ValueError, OSError, cv2.error, win32gui.error) as exc:
                         AppLogger.debug(f"Image Direct scan failed: {exc}")
                         continue
@@ -453,6 +454,35 @@ class AutoClicker:
                 else:
                     next_row = 0
             stop.wait(0.01)
+
+    def _match_image_direct(self, action, hwnd, frame):
+        if frame is None:
+            return None
+        left, top, _, _ = frame[1]
+        path = action.data.get("image_path", "")
+        key = (action, hwnd, path)
+        centers = []
+        last = self._direct_last_match.get(key)
+        if last is not None:
+            centers.append((left + last[0], top + last[1]))
+        try:
+            relative = action.data.get("region_window_center") if hwnd is not None else None
+            if relative is not None:
+                x, y = relative
+                centers.append((left + int(x), top + int(y)))
+            else:
+                x1, y1, x2, y2 = (int(action.data[f"region_{edge}"]) for edge in ("x1", "y1", "x2", "y2"))
+                if x2 > x1 and y2 > y1:
+                    centers.append(((x1 + x2) // 2, (y1 + y2) // 2))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass  # Older or incomplete rows can still use the full frame.
+        if centers:
+            match = self.image_matcher.match_in_frame(path, frame, search_centers=centers)
+        else:
+            match = self.image_matcher.match_in_frame(path, frame)
+        if match is not None:
+            self._direct_last_match[key] = (match[0] - left, match[1] - top)
+        return match
 
     def _dispatch_direct_match(self):
         if not self._direct_rows or not self._direct_wake.is_set():
@@ -897,6 +927,10 @@ class AutoClicker:
             if not ok:
                 self._stop_due_to_target_error(error, target_title)
                 return False
+        if action.type == ClickType.IMAGE_DIRECT:
+            return self._match_image_direct(
+                action, target_hwnd, self.image_matcher.capture_match_frame(target_hwnd)) is not None
+        if target_hwnd is not None:
             return self.image_matcher.find_image_in_window(image_path, target_hwnd) is not None
         
         return self.image_matcher.find_image(image_path) is not None
@@ -1200,10 +1234,8 @@ class AutoClicker:
             return False
         
         if match_pos is None:
-            if target_hwnd is not None:
-                match_pos = self.image_matcher.find_image_in_window(image_path, target_hwnd)
-            else:
-                match_pos = self.image_matcher.find_image(image_path)
+            frame = self.image_matcher.capture_match_frame(target_hwnd)
+            match_pos = self._match_image_direct(action, target_hwnd, frame)
         
         if not match_pos:
             self._notify_status(f"Image not found: {os.path.basename(image_path)}")
