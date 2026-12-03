@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit
+from PyQt6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QLineEdit, QMenu
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtCore import QPoint
 from PyQt6.QtTest import QTest
@@ -23,11 +23,225 @@ from test_unity_profiles import candidate
 
 
 class UnityProfileUITests(unittest.TestCase):
-    def test_image_direct_hotkey_adds_one_capture_then_exits(self):
+    def test_quick_drag_button_uses_toolbar_drop_as_start_then_saves_second_click(self):
         w = self.window
         w.selected_target_window = Window(123, "Test", "TestWindow")
         w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
-        key = getattr(Key, w.hotkey_bindings["record_image_direct"])
+        with patch.object(w, "_ensure_target_selected", return_value=True), \
+             patch("src.window_region_selector.win32gui.GetWindowRect", return_value=(100, 100, 600, 500)), \
+             patch("src.main_window.win32gui.IsWindow", return_value=True), \
+             patch("src.main_window.win32gui.ScreenToClient",
+                   side_effect=lambda _, point: (point[0] - 100, point[1] - 100)), \
+             patch("src.main_window.choose_advanced_action_by_choice") as old_chooser:
+            w.on_advanced_toolbar_drop("Drag Drop", 145, 165)
+            overlay = w._quick_drag_overlay
+            self.assertEqual(overlay._drag_anchor, QPoint(45, 65))
+            self.assertEqual(w.script_groups[0]["actions"], [])
+            QTest.mouseMove(overlay, QPoint(180, 155))
+            self.app.processEvents()
+            self.assertEqual(overlay._drop_pointer, QPoint(180, 155))
+            self.assertEqual(overlay._drag_anchor, QPoint(45, 65))
+            QTest.mouseClick(overlay, Qt.MouseButton.LeftButton, pos=QPoint(180, 155))
+            [entry] = w.script_groups[0]["actions"]
+            action = entry["action"]
+            self.assertEqual(action.type, ClickType.POSITION)
+            self.assertEqual(action.data["action_mode"], "mouse_drag")
+            self.assertEqual((action.data["client_x"], action.data["client_y"]), (45, 65))
+            self.assertEqual((action.data["drag_client_x"], action.data["drag_client_y"]), (180, 155))
+            self.assertIsNone(w._quick_drag_overlay)
+            old_chooser.assert_not_called()
+
+            w.on_advanced_toolbar_drop("Drag Drop", 145, 165)
+            QTest.keyClick(w._quick_drag_overlay, Qt.Key.Key_Escape)
+            self.assertIsNone(w._quick_drag_overlay)
+            self.assertEqual(len(w.script_groups[0]["actions"]), 1)
+
+    def test_if_creation_is_only_available_on_image_recognition(self):
+        w = self.window
+        w._add_action_to_selected_branch(ClickAction(ClickType.POSITION))
+        w._add_action_to_selected_branch(ClickAction(ClickType.IMAGE_RECOGNITION))
+        w.update_table()
+        w.show()
+        self.app.processEvents()
+        branch = w.script_tree.topLevelItem(0)
+        menus = []
+        with patch.object(QMenu, "exec", new=lambda menu, *_: menus.append([item.text() for item in menu.actions()])):
+            for item in (branch, branch.child(0), branch.child(1)):
+                w.on_script_tree_context_menu_requested(w.script_tree.visualItemRect(item).center())
+        self.assertNotIn("Add IF", menus[0])
+        self.assertNotIn("Add IF", menus[1])
+        self.assertIn("Add IF", menus[2])
+        self.assertNotIn("Quick IF", menus[2])
+
+        def accept(dialog):
+            combos = dialog.findChildren(QComboBox)
+            condition = next(combo for combo in combos if combo.findData("image_visible") >= 0)
+            self.assertEqual(condition.count(), 2)
+            then = next(combo for combo in combos if combo.findData("run_branch") >= 0)
+            self.assertEqual(then.count(), 2)
+            target = next(combo for combo in combos if combo.findData(w.script_groups[0]["id"]) >= 0)
+            target.setCurrentIndex(0)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", new=accept):
+            w.on_add_if(branch.child(1))
+        actions = w.script_groups[0]["actions"]
+        self.assertEqual(actions[2]["action"].type, ClickType.IF)
+        self.assertEqual(actions[2]["action"].data["source_action_id"], actions[1]["id"])
+        row = w.script_tree.topLevelItem(0).child(1)
+        self.assertIs(row.child(0), w._tree_action_items[(0, 2)])
+        script, _ = w._build_runtime_script_and_key_map()
+        self.assertEqual(script.actions[2].data["__parent_runtime_index"], 1)
+        with patch("src.auto_clicker.threading.Thread"):
+            w.auto_clicker.execute_script(script)
+            self.assertIn(1, w.auto_clicker._background_ocr_rows)
+        w.auto_clicker.is_running = False
+
+    def test_if_follows_its_source_across_branches(self):
+        w = self.window
+        w.script_groups.append({"name": "Other", "actions": []})
+        for branch in (0, 1):
+            w._add_action_to_selected_branch(ClickAction(ClickType.IMAGE_RECOGNITION), branch_index=branch)
+        first = w.script_groups[0]["actions"][0]
+        second = w.script_groups[1]["actions"][0]
+        rule = ClickAction(ClickType.IF, source_action_id=first["id"])
+        w._add_action_to_selected_branch(rule, branch_index=1)
+        w.update_table()
+        self.assertEqual(w.script_groups[0]["actions"][1]["parent_id"], first["id"])
+        item = w.script_tree.topLevelItem(0).child(0).child(0)
+        with patch.object(w, "_show_if_dialog", return_value={"source_action_id": second["id"]}):
+            w.on_edit_if(item)
+        self.assertEqual(w.script_groups[1]["actions"][1]["parent_id"], second["id"])
+        self.assertIs(w.script_tree.topLevelItem(1).child(0).child(0), w._tree_action_items[(1, 1)])
+        self.assertEqual(len(w.script_groups[0]["actions"]), 1)
+
+    def test_if_branch_target_survives_reorder_and_includes_unchecked_rows(self):
+        w = self.window
+        w._add_action_to_selected_branch(ClickAction(ClickType.IMAGE_RECOGNITION))
+        source_entry = w.script_groups[0]["actions"][0]
+        w._add_action_to_selected_branch(ClickAction(
+            ClickType.IF, source_action_id=source_entry["id"], then_action="run_branch", target_branch_index=1
+        ))
+        w.script_groups.append({"name": "Called", "enabled": False, "actions": []})
+        w._add_action_to_selected_branch(ClickAction(ClickType.POSITION, x=42), branch_index=1)
+        w.script_groups[1]["actions"][0]["enabled"] = False
+        w.update_table()
+        moved = w.script_tree.takeTopLevelItem(1)
+        w.script_tree.insertTopLevelItem(0, moved)
+        w._rebuild_groups_from_tree()
+        w.update_table()
+        script, _ = w._build_runtime_script_and_key_map()
+        target = script.actions[0]
+        self.assertFalse(target.data["__normal_enabled"])
+        self.assertEqual(target.data["x"], 42)
+        self.assertEqual(script.actions[2].data["__run_branch_runtime_indices"], [0])
+        saved = w._serialize_grouped_script()
+        w._load_grouped_script_data(saved)
+        w.update_table()
+        script, _ = w._build_runtime_script_and_key_map()
+        self.assertEqual(script.actions[2].data["__run_branch_runtime_indices"], [0])
+
+    def test_image_direct_hotkey_adds_one_capture_then_exits(self):
+        self._check_single_image_capture("record_image_direct")
+
+    def test_image_recognition_hotkey_adds_one_capture_then_exits(self):
+        self._check_single_image_capture("record_image_recognition")
+
+    def test_image_based_records_left_click_or_advanced_action_and_exits(self):
+        w = self.window
+        w.selected_target_window = Window(123, "Test", "TestWindow")
+        w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
+        for button, expected in ((Qt.MouseButton.LeftButton, "left"), (Qt.MouseButton.RightButton, "middle")):
+            with self.subTest(button=button):
+                with patch.object(w, "_ensure_target_selected", return_value=True), \
+                     patch("src.image_recording_manager.ImageRecordingManager._show_region_selector") as selector, \
+                     patch("src.image_recording_manager.ImageMatcher.capture_region", return_value=True), \
+                     patch("src.image_recording_manager.ImageConfirmationDialog") as confirmation, \
+                     patch("src.window_region_selector.win32gui.GetWindowRect", return_value=(100, 100, 600, 500)), \
+                     patch("src.image_recording_manager.win32gui.ScreenToClient", return_value=(27, 42)) as client, \
+                     patch("src.image_recording_manager.choose_advanced_action",
+                           side_effect=[None, {"action_mode": "mouse_click", "mouse_button": "middle"}]) as choose:
+                    action_count = len(w.script_groups[0]["actions"])
+                    w.on_toolbar_add_action(ClickType.IMAGE, w.btn_tool_image)
+                    manager = w.image_recording_manager
+                    manager._on_region_selected(110, 120, 140, 150)
+                    confirmation.assert_not_called()
+                    overlay = manager.click_position_overlay
+                    dialog = manager.image_dialogs[-1]
+                    self.assertTrue(dialog.isVisible())
+                    point = QPoint(27, 42)
+                    global_point = overlay.mapToGlobal(point)
+                    if button == Qt.MouseButton.RightButton:
+                        QTest.mouseClick(overlay, button, pos=point)
+                        self.assertTrue(manager.is_recording)
+                        self.assertTrue(overlay.isVisible())
+                        self.assertTrue(dialog.isVisible())
+                    QTest.mouseClick(overlay, button, pos=point)
+                    if button == Qt.MouseButton.RightButton:
+                        choose.assert_called_with(w, global_point.x(), global_point.y(), deferred_drag=True)
+                        self.assertEqual(choose.call_count, 2)
+                    else:
+                        choose.assert_not_called()
+                    client.assert_called_once_with(123, (global_point.x(), global_point.y()))
+                    actions = w.script_groups[0]["actions"]
+                    self.assertEqual(len(actions), action_count + 1)
+                    self.assertEqual(actions[-1]["action"].data["mouse_button"], expected)
+                    self.assertEqual(actions[-1]["action"].data["click_client_x"], 27)
+                    self.assertFalse(manager.is_recording)
+                    self.assertFalse(w.btn_tool_image.isChecked())
+                    self.assertFalse(dialog.isVisible())
+                    self.assertFalse(overlay.isVisible())
+                    selector.assert_called_once()
+
+    def test_image_based_drag_keeps_start_fixed_until_drop_click(self):
+        w = self.window
+        w.selected_target_window = Window(123, "Test", "TestWindow")
+        w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
+        with patch.object(w, "_ensure_target_selected", return_value=True), \
+             patch("src.image_recording_manager.ImageRecordingManager._show_region_selector"), \
+             patch("src.image_recording_manager.ImageMatcher.capture_region", return_value=True), \
+             patch("src.window_region_selector.win32gui.GetWindowRect", return_value=(100, 100, 600, 500)), \
+             patch("src.image_recording_manager.win32gui.ScreenToClient",
+                   side_effect=lambda _, point: (point[0] - 100, point[1] - 100)), \
+             patch("src.image_recording_manager.choose_advanced_action",
+                   return_value={"action_mode": "mouse_drag", "mouse_button": "left"}) as choose:
+            w.on_toolbar_add_action(ClickType.IMAGE, w.btn_tool_image)
+            manager = w.image_recording_manager
+            manager._on_region_selected(110, 120, 140, 150)
+            overlay = manager.click_position_overlay
+            dialog = manager.image_dialogs[-1]
+            start = QPoint(45, 65)
+            drop = QPoint(180, 155)
+            start_screen = overlay.mapToGlobal(start)
+            drop_screen = overlay.mapToGlobal(drop)
+            QTest.mouseClick(overlay, Qt.MouseButton.RightButton, pos=start)
+            choose.assert_called_once_with(w, start_screen.x(), start_screen.y(), deferred_drag=True)
+            self.assertEqual(overlay._drag_anchor, start)
+            self.assertFalse(dialog.isVisible())
+            self.assertEqual(w.script_groups[0]["actions"], [])
+            QTest.mouseMove(overlay, drop)
+            self.app.processEvents()
+            self.assertEqual(overlay._drop_pointer, drop)
+            self.assertEqual(overlay._drag_anchor, start)
+            QTest.mouseClick(overlay, Qt.MouseButton.LeftButton, pos=drop)
+
+        [entry] = w.script_groups[0]["actions"]
+        action = entry["action"]
+        self.assertEqual(action.data["action_mode"], "mouse_drag")
+        self.assertEqual((action.data["click_x"], action.data["click_y"]), (start_screen.x(), start_screen.y()))
+        self.assertEqual((action.data["drag_to_x"], action.data["drag_to_y"]), (drop_screen.x(), drop_screen.y()))
+        self.assertEqual((action.data["click_client_x"], action.data["click_client_y"]), (45, 65))
+        self.assertEqual((action.data["drag_client_x"], action.data["drag_client_y"]), (180, 155))
+        self.assertFalse(manager.is_recording)
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(w.btn_tool_image.isChecked())
+
+    def _check_single_image_capture(self, hotkey):
+        w = self.window
+        w.selected_target_window = Window(123, "Test", "TestWindow")
+        w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
+        key = getattr(Key, w.hotkey_bindings[hotkey])
+        _, _, expected_type, button_attr = w.ACTION_TOOL_HOTKEYS[hotkey]
         with patch.object(w, "_ensure_target_selected", return_value=True), \
              patch("src.image_recording_manager.ImageRecordingManager._show_region_selector") as overlay, \
              patch("src.image_recording_manager.ImageMatcher.capture_region", return_value=True), \
@@ -42,9 +256,9 @@ class UnityProfileUITests(unittest.TestCase):
             overlay.assert_called_once()
             actions = w.script_groups[0]["actions"]
             self.assertEqual(len(actions), 1)
-            self.assertEqual(actions[0]["action"].type, ClickType.IMAGE_DIRECT)
+            self.assertEqual(actions[0]["action"].type, expected_type)
             self.assertFalse(manager.is_recording)
-            self.assertFalse(w.btn_tool_image_direct.isChecked())
+            self.assertFalse(getattr(w, button_attr).isChecked())
             w.keyboard_listener.on_release(key)
 
     def test_double_click_image_column_displays_larger_preview(self):

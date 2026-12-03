@@ -208,7 +208,8 @@ def _ask_hotkey(parent):
     return keys
 
 
-def choose_advanced_action(parent, start_x: int | None = None, start_y: int | None = None):
+def choose_advanced_action(parent, start_x: int | None = None, start_y: int | None = None, *,
+                           deferred_drag=False):
     """
     Open action chooser near cursor.
     Returns a dict describing the selected action or None if cancelled.
@@ -230,6 +231,8 @@ def choose_advanced_action(parent, start_x: int | None = None, start_y: int | No
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     choice = dialog.textValue()
+    if choice == "Drag Drop" and deferred_drag:
+        return {"action_mode": "mouse_drag", "mouse_button": "left"}
     return choose_advanced_action_by_choice(parent, choice, start_x, start_y)
 
 

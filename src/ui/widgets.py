@@ -42,6 +42,8 @@ class ScriptTreeWidget(QTreeWidget):
         indicator = self.dropIndicatorPosition()
         selected_action_payloads = []
         for it in self.selectedItems():
+            if not it.flags() & Qt.ItemFlag.ItemIsDragEnabled:
+                continue
             try:
                 p = it.data(0, Qt.ItemDataRole.UserRole)
             except Exception:
@@ -104,6 +106,9 @@ class ScriptTreeWidget(QTreeWidget):
             and source_payload[0] == "action" and target_payload[0] == "action"
             and indicator == QAbstractItemView.DropIndicatorPosition.OnItem
         ):
+            if not target_item.flags() & Qt.ItemFlag.ItemIsDropEnabled:
+                event.ignore()
+                return
             source_candidates = list(selected_action_payloads)
             if not source_candidates and source_payload != target_payload:
                 source_candidates = [(source_payload[0], int(source_payload[1]), int(source_payload[2]))]

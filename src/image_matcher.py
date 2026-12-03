@@ -48,6 +48,13 @@ class ImageMatcher:
         return frame, (left, top, left + width, top + height)
 
     def match_in_frame(self, template_path, captured, *, search_centers=()):
+        rect = self.match_rect_in_frame(template_path, captured, search_centers=search_centers)
+        if rect is None:
+            return None
+        x1, y1, x2, y2 = rect
+        return (x1 + x2) // 2, (y1 + y2) // 2
+
+    def match_rect_in_frame(self, template_path, captured, *, search_centers=()):
         """Try neighborhoods in screen coordinates before searching the full frame."""
         if captured is None:
             return None
@@ -69,7 +76,8 @@ class ImageMatcher:
             result = cv2.matchTemplate(frame[y1:y2, x1:x2], template, cv2.TM_CCOEFF_NORMED)
             _, score, _, (x, y) = cv2.minMaxLoc(result)
             if score >= self.confidence:
-                return left + x1 + x + width // 2, top + y1 + y + height // 2
+                screen_x, screen_y = left + x1 + x, top + y1 + y
+                return screen_x, screen_y, screen_x + width, screen_y + height
             return None
 
         full = (0, 0, frame_width, frame_height)

@@ -23,6 +23,7 @@ class Config:
         "auto_save": True,
         "last_script": None,
         "auto_check_updates": True,
+        "close_to_tray": False,
         "github_repo": GITHUB_REPO,
         "background_mouse_compatibility": False,
         "unity_virtual_mouse": False,

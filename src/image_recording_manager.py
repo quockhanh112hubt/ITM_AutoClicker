@@ -1,21 +1,19 @@
 """
 Image Recording Manager - Handles the complete flow of image-based click recording
 """
-from typing import Callable, List, Tuple, Optional
+from typing import Callable, List, Optional
 import os
-import time
 import re
 from PyQt6.QtWidgets import QMessageBox
 from src.keyboard_listener import KeyboardListener
 from src.image_matcher import ImageMatcher
 from src.window_picker import WindowPickerDialog, Window
-from src.window_region_selector import WindowRegionSelector
+from src.window_region_selector import ClickPositionOverlay, WindowRegionSelector
 from src.image_dialogs import ImageConfirmationDialog, ClickPositionDialog
 from src.action_options import choose_advanced_action
-from pynput import mouse
-from PIL import Image
 import win32gui
 from src.logger import AppLogger
+from src.constants import DEFAULT_DRAG_MS
 
 
 class ImageRecordingManager:
@@ -26,7 +24,6 @@ class ImageRecordingManager:
         on_complete: Callable = None,
         on_cancel: Callable = None,
         on_image_recorded: Callable = None,
-        key_bindings: Optional[dict] = None,
         parent=None
     ):
         """
@@ -48,14 +45,17 @@ class ImageRecordingManager:
         
         self.keyboard_listener = KeyboardListener()
         self.region_selector: Optional[WindowRegionSelector] = None
+        self.click_position_overlay: Optional[ClickPositionOverlay] = None
         self.image_dialogs = []
         self.target_window: Optional[Window] = None
         self.require_click_position = True
         self.single_capture = False
-        self.key_bindings = key_bindings or {}
         self._waiting_for_click_position = False
         self._waiting_image_path = ""
         self._waiting_region: Optional[tuple[int, int, int, int]] = None
+        self._waiting_region_window_center: Optional[tuple[int, int]] = None
+        self._choosing_click_action = False
+        self._drag_start: Optional[tuple[int, int]] = None
         
     def start(self, target_window: Optional[Window] = None, require_click_position: bool = True, *,
               single_capture: bool = False):
@@ -67,13 +67,8 @@ class ImageRecordingManager:
         self.require_click_position = require_click_position
         self.single_capture = single_capture
         
-        for logical_key, physical_key in self.key_bindings.items():
-            self.keyboard_listener.set_binding(logical_key, physical_key)
-        
         # Register keyboard callbacks
         self.keyboard_listener.register_callback('esc', self._on_esc)
-        self.keyboard_listener.register_callback('page_up', self._on_page_up)
-        self.keyboard_listener.register_callback('page_down', self._on_page_down)
         self.keyboard_listener.start()
         
         # Use pre-selected target if provided, otherwise ask user.
@@ -130,7 +125,7 @@ class ImageRecordingManager:
         self._close_region_selector()
         
         # Use Qt signal only to avoid duplicate callbacks.
-        self.region_selector = WindowRegionSelector(self.target_window.hwnd)
+        self.region_selector = WindowRegionSelector(self._target_hwnd())
         
         # Connect signal and show
         self.region_selector.region_selected.connect(self._on_region_selected)
@@ -172,7 +167,7 @@ class ImageRecordingManager:
     
     def _on_region_selected(self, x1: int, y1: int, x2: int, y2: int):
         """Handle region selected from overlay"""
-        if not self.is_recording:
+        if not self.is_recording or self._waiting_for_click_position:
             return
         
         AppLogger.debug(f"Region selected: ({x1}, {y1}) to ({x2}, {y2})")
@@ -184,7 +179,7 @@ class ImageRecordingManager:
         # Save captured image
         image_path = os.path.join(images_dir, f"image_{self.current_image_num}.png")
         AppLogger.debug(f"Capturing region and saving to: {image_path}")
-        hwnd = self.target_window.hwnd if self.target_window else None
+        hwnd = self._target_hwnd()
         if not ImageMatcher.capture_region(x1, y1, x2, y2, image_path, hwnd=hwnd):
             QMessageBox.warning(self.parent, "Image capture failed",
                 "Could not save a template from the target. Keep the target visible and select the region again.")
@@ -192,7 +187,9 @@ class ImageRecordingManager:
                 self._show_region_selector()
             return
         
-        if self.single_capture:
+        if self.require_click_position:
+            self._show_click_position_dialog(image_path, x1, y1, x2, y2)
+        elif self.single_capture:
             if self._record_image_only(image_path, x1, y1, x2, y2):
                 self.finish()
             else:
@@ -201,13 +198,21 @@ class ImageRecordingManager:
         else:
             self._show_confirmation_dialog(image_path, x1, y1, x2, y2)
     
-    def _record_image_only(self, image_path: str, x1: int, y1: int, x2: int, y2: int) -> bool:
-        region_window_center = None
+    def _target_hwnd(self):
+        target = self.target_window
+        if target is None or target.class_name == WindowPickerDialog.FULL_SCREEN_CLASS:
+            return None
+        return int(target.hwnd)
+
+    def _region_window_center(self, x1: int, y1: int, x2: int, y2: int) -> Optional[tuple[int, int]]:
         if self.target_window and self.region_selector:
-            region_window_center = (
+            return (
                 (x1 + x2) // 2 - self.region_selector.window_x1_orig,
                 (y1 + y2) // 2 - self.region_selector.window_y1_orig,
             )
+        return None
+
+    def _record_image_only(self, image_path: str, x1: int, y1: int, x2: int, y2: int) -> bool:
         recorded = {
             "image_path": image_path,
             "click_x": None,
@@ -218,10 +223,10 @@ class ImageRecordingManager:
             "region_y1": y1,
             "region_x2": x2,
             "region_y2": y2,
-            "region_window_center": region_window_center,
+            "region_window_center": self._region_window_center(x1, y1, x2, y2),
             "action_mode": "mouse_click",
             "mouse_button": "left",
-            "target_hwnd": int(self.target_window.hwnd) if self.target_window else None,
+            "target_hwnd": self._target_hwnd(),
             "target_title": self.target_window.title if self.target_window else "",
         }
         if self.on_image_recorded:
@@ -243,12 +248,8 @@ class ImageRecordingManager:
                 dialog.close()
             except:
                 pass
-            if self.require_click_position:
-                # Proceed to ask for click position
-                self._show_click_position_dialog(image_path, int(x1), int(y1), int(x2), int(y2))
-            else:
-                self._record_image_only(image_path, x1, y1, x2, y2)
-                self._start_next_image()
+            self._record_image_only(image_path, x1, y1, x2, y2)
+            self._start_next_image()
 
         def on_rejected():
             try:
@@ -280,189 +281,164 @@ class ImageRecordingManager:
         self._waiting_for_click_position = True
         self._waiting_image_path = image_path
         self._waiting_region = (int(x1), int(y1), int(x2), int(y2))
+        self._waiting_region_window_center = self._region_window_center(x1, y1, x2, y2)
 
-        # If the dialog emits that recording was cancelled, handle it
-        def on_cancelled():
-            try:
-                dialog.close()
-            except:
-                pass
-            self._waiting_for_click_position = False
-            self._waiting_region = None
-            # remove the last image saved (if exists)
-            try:
-                os.remove(image_path)
-            except:
-                pass
-            # Continue with next image capture
-            self._start_next_image()
-
-        dialog.recording_cancelled.connect(on_cancelled)
-
+        self._close_region_selector()
+        dialog.rejected.connect(self.cancel)
+        try:
+            self.click_position_overlay = ClickPositionOverlay(self._target_hwnd())
+            self.click_position_overlay.position_selected.connect(self._on_click_position_selected)
+            self.click_position_overlay.drop_selected.connect(self._on_drop_position_selected)
+            self.click_position_overlay.selection_cancelled.connect(self.cancel)
+            self.click_position_overlay.show()
+        except Exception as exc:
+            QMessageBox.warning(self.parent, "Set Click Position", f"Cannot select a click position: {exc}")
+            self.cancel()
+            return
         dialog.show()
-    
-    def _on_page_up(self):
-        """Handle PAGE UP key press"""
-        self._record_waiting_click_position({"action_mode": "mouse_click", "mouse_button": "left"})
-    
-    def _on_page_down(self):
-        """Handle PAGE DOWN key press for custom image-click action"""
-        if not self.is_recording:
-            return
-        
-        mouse_controller = mouse.Controller()
-        start_x, start_y = mouse_controller.position
-        
-        action_data = self._choose_click_action(int(start_x), int(start_y))
-        if not action_data:
-            return
-        self._record_waiting_click_position(action_data, start_x=int(start_x), start_y=int(start_y))
-    
-    def _choose_click_action(self, start_x: int | None = None, start_y: int | None = None):
-        """Choose click action for current click-position recording."""
-        return choose_advanced_action(self.parent, start_x, start_y)
-    
-    def _record_waiting_click_position(self, action_data: dict, start_x: int | None = None, start_y: int | None = None):
-        """Record click position while waiting for click dialog."""
-        if not self.is_recording:
-            return
-        
-        # Get mouse position
-        if start_x is None or start_y is None:
-            mouse_controller = mouse.Controller()
-            x, y = mouse_controller.position
-        else:
-            x, y = int(start_x), int(start_y)
-        
-        # If waiting for click position, record it
-        if hasattr(self, '_waiting_for_click_position') and self._waiting_for_click_position:
-            # Store the image with click position
-            click_client_x = None
-            click_client_y = None
-            target_hwnd = None
-            target_title = ""
-            if self.target_window:
-                target_hwnd = int(self.target_window.hwnd)
-                target_title = self.target_window.title
-                try:
-                    click_client_x, click_client_y = win32gui.ScreenToClient(target_hwnd, (int(x), int(y)))
-                except Exception:
-                    click_client_x = None
-                    click_client_y = None
 
-            recorded = {
-                "image_path": self._waiting_image_path,
-                "click_x": int(x),
-                "click_y": int(y),
-                "click_client_x": click_client_x,
-                "click_client_y": click_client_y,
-                "region_x1": int(self._waiting_region[0]) if self._waiting_region else None,
-                "region_y1": int(self._waiting_region[1]) if self._waiting_region else None,
-                "region_x2": int(self._waiting_region[2]) if self._waiting_region else None,
-                "region_y2": int(self._waiting_region[3]) if self._waiting_region else None,
-                "action_mode": str(action_data.get("action_mode", "mouse_click")).lower(),
-                "mouse_button": str(action_data.get("mouse_button", "left")).lower(),
-                "scroll_clicks": action_data.get("scroll_clicks"),
-                "hold_ms": action_data.get("hold_ms"),
-                "drag_to_x": action_data.get("drag_to_x"),
-                "drag_to_y": action_data.get("drag_to_y"),
-                "drag_client_x": None,
-                "drag_client_y": None,
-                "drag_ms": action_data.get("drag_ms"),
-                "key_name": action_data.get("key_name"),
-                "hotkey_keys": action_data.get("hotkey_keys"),
-                "target_hwnd": target_hwnd,
-                "target_title": target_title
-            }
-            if (
-                target_hwnd is not None
-                and recorded.get("drag_to_x") is not None
-                and recorded.get("drag_to_y") is not None
-            ):
-                try:
-                    dcx, dcy = win32gui.ScreenToClient(
-                        int(target_hwnd),
-                        (int(recorded.get("drag_to_x")), int(recorded.get("drag_to_y")))
-                    )
-                    recorded["drag_client_x"] = int(dcx)
-                    recorded["drag_client_y"] = int(dcy)
-                except Exception:
-                    pass
-            self.recorded_images.append(recorded)
-            
-            self._waiting_for_click_position = False
-            self._waiting_image_path = ""
-            self._waiting_region = None
-            current_count = len(self.recorded_images)
-            
-            # Update dialog if it exists
-            if self.image_dialogs:
-                last_dialog = self.image_dialogs[-1]
-                if isinstance(last_dialog, ClickPositionDialog):
-                    last_dialog.update_position(int(x), int(y), mouse_button=recorded.get("mouse_button", "left"))
-                    last_dialog.close()
-            
-            # Immediately persist each captured item through callback.
-            if self.on_image_recorded:
-                try:
-                    self.on_image_recorded(recorded, current_count)
-                except Exception as e:
-                    AppLogger.warning(f"on_image_recorded callback failed: {e}")
-            
-            # Continue recording loop until user presses ESC.
-            self._start_next_image()
+    def _on_click_position_selected(self, x: int, y: int, advanced: bool):
+        if not self.is_recording or not self._waiting_for_click_position or self._choosing_click_action:
+            return
+        if not advanced:
+            self._record_waiting_click_position({"action_mode": "mouse_click", "mouse_button": "left"}, x, y)
+            return
 
-    def record_action_from_toolbar(self, action_data: dict, start_x: int | None = None, start_y: int | None = None):
-        """Public helper: apply one advanced action while waiting for click position."""
-        self._record_waiting_click_position(action_data, start_x=start_x, start_y=start_y)
-    
+        overlay = self.click_position_overlay
+        dialog = self.image_dialogs[-1]
+        self._choosing_click_action = True
+        overlay.hide()
+        dialog.hide()
+        try:
+            action = choose_advanced_action(self.parent, x, y, deferred_drag=True)
+            if self.is_recording and action:
+                if action["action_mode"] == "mouse_drag":
+                    self._drag_start = (x, y)
+                    overlay.begin_drag()
+                else:
+                    self._record_waiting_click_position(action, x, y)
+        finally:
+            self._choosing_click_action = False
+            if self.is_recording:
+                overlay.show()
+                if self._drag_start is None:
+                    dialog.show()
+
+    def _on_drop_position_selected(self, x: int, y: int):
+        if self._drag_start is None:
+            return
+        self._record_waiting_click_position({
+            "action_mode": "mouse_drag",
+            "mouse_button": "left",
+            "drag_to_x": x,
+            "drag_to_y": y,
+            "drag_ms": DEFAULT_DRAG_MS,
+        }, *self._drag_start)
+
+    def _record_waiting_click_position(self, action_data: dict, x: int, y: int):
+        """Add the selected action at the position picked on the overlay."""
+        if not self.is_recording or not self._waiting_for_click_position:
+            return
+
+        click_client_x = None
+        click_client_y = None
+        target_hwnd = self._target_hwnd()
+        target_title = self.target_window.title if self.target_window else ""
+        if target_hwnd is not None:
+            try:
+                click_client_x, click_client_y = win32gui.ScreenToClient(target_hwnd, (x, y))
+            except Exception as exc:
+                QMessageBox.warning(self.parent, "Set Click Position", f"Cannot read the target position: {exc}")
+                return
+
+        recorded = {
+            "image_path": self._waiting_image_path,
+            "click_x": int(x),
+            "click_y": int(y),
+            "click_client_x": click_client_x,
+            "click_client_y": click_client_y,
+            "region_x1": int(self._waiting_region[0]) if self._waiting_region else None,
+            "region_y1": int(self._waiting_region[1]) if self._waiting_region else None,
+            "region_x2": int(self._waiting_region[2]) if self._waiting_region else None,
+            "region_y2": int(self._waiting_region[3]) if self._waiting_region else None,
+            "region_window_center": self._waiting_region_window_center,
+            "action_mode": str(action_data.get("action_mode", "mouse_click")).lower(),
+            "mouse_button": str(action_data.get("mouse_button", "left")).lower(),
+            "scroll_clicks": action_data.get("scroll_clicks"),
+            "hold_ms": action_data.get("hold_ms"),
+            "drag_to_x": action_data.get("drag_to_x"),
+            "drag_to_y": action_data.get("drag_to_y"),
+            "drag_client_x": None,
+            "drag_client_y": None,
+            "drag_ms": action_data.get("drag_ms"),
+            "key_name": action_data.get("key_name"),
+            "hotkey_keys": action_data.get("hotkey_keys"),
+            "target_hwnd": target_hwnd,
+            "target_title": target_title
+        }
+        if (
+            target_hwnd is not None
+            and recorded.get("drag_to_x") is not None
+            and recorded.get("drag_to_y") is not None
+        ):
+            try:
+                dcx, dcy = win32gui.ScreenToClient(
+                    int(target_hwnd),
+                    (int(recorded.get("drag_to_x")), int(recorded.get("drag_to_y")))
+                )
+                recorded["drag_client_x"] = int(dcx)
+                recorded["drag_client_y"] = int(dcy)
+            except Exception:
+                pass
+        if self.on_image_recorded:
+            try:
+                self.on_image_recorded(recorded, len(self.recorded_images) + 1)
+            except Exception as exc:
+                AppLogger.warning(f"on_image_recorded callback failed: {exc}")
+                QMessageBox.warning(self.parent, "Image recording failed", "Could not add the action to the script.")
+                return
+        self.recorded_images.append(recorded)
+        self._waiting_image_path = ""   # This file now belongs to the saved action.
+        self.finish()
+
     def _on_esc(self):
-        """Handle ESC key press"""
-        if self.is_recording:
-            self._finish_recording()
-    
+        if not self._choosing_click_action:
+            self.finish()
+
     def _finish_recording(self, cancelled: bool = False):
-        """Finish recording and clean up"""
+        """Stop listening, close the overlay and discard an uncommitted template."""
+        if not self.is_recording:
+            return
+
         self.is_recording = False
-        self._waiting_for_click_position = False
+        if self._waiting_image_path:
+            try:
+                os.remove(self._waiting_image_path)
+            except OSError:
+                pass
         self._waiting_image_path = ""
+        self._waiting_for_click_position = False
+        self._drag_start = None
         self._waiting_region = None
-        
-        # Unregister callbacks
+        self._waiting_region_window_center = None
+
         self.keyboard_listener.unregister_callback('esc', self._on_esc)
-        self.keyboard_listener.unregister_callback('page_up', self._on_page_up)
-        self.keyboard_listener.unregister_callback('page_down', self._on_page_down)
         self.keyboard_listener.stop()
-        
-        # Close overlay + dialogs immediately
+        if self.click_position_overlay is not None:
+            self.click_position_overlay.close()
+            self.click_position_overlay.deleteLater()
+            self.click_position_overlay = None
         self._close_region_selector()
         self._close_image_dialogs()
-        
-        # Call completion callback
-        if self.on_complete:
+
+        if cancelled:
+            if self.on_cancel:
+                self.on_cancel()
+        elif self.on_complete:
             self.on_complete(self.recorded_images)
-    
+
     def cancel(self):
-        """Cancel recording"""
-        self.is_recording = False
-        self._waiting_for_click_position = False
-        self._waiting_image_path = ""
-        self._waiting_region = None
-        
-        # Cleanup
-        self.keyboard_listener.unregister_callback('esc', self._on_esc)
-        self.keyboard_listener.unregister_callback('page_up', self._on_page_up)
-        self.keyboard_listener.unregister_callback('page_down', self._on_page_down)
-        self.keyboard_listener.stop()
-        
-        self._close_region_selector()
-        self._close_image_dialogs()
-        
-        # Call cancel callback
-        if self.on_cancel:
-            self.on_cancel()
-    
+        self._finish_recording(cancelled=True)
+
     def finish(self):
-        """Finish recording gracefully (ESC-like behavior)."""
-        if self.is_recording:
-            self._finish_recording(cancelled=False)
+        self._finish_recording()

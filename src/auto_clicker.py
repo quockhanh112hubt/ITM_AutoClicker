@@ -9,7 +9,6 @@ import shutil
 import sys
 import cv2
 import numpy as np
-from PIL import ImageGrab
 from src.click_script import ClickScript, ClickAction, ClickType
 from src.image_matcher import ImageMatcher
 from src.logger import AppLogger
@@ -112,7 +111,7 @@ class AutoClicker:
         self._priority_stop = threading.Event()
         self._priority_epoch = 0
         self._priority_last_click = {}
-        self._direct_last_match = {}
+        self._image_last_match = {}
         self._priority_thread = None
         self._cycle_had_action = False
         self._on_status_changed: Optional[Callable] = None
@@ -122,12 +121,13 @@ class AutoClicker:
         self._next_action_index = 0
         self._cycle_executed_by_index: Dict[int, bool] = {}
         self._pending_runtime_indices: list[int] = []
-        self._pending_runtime_forced_counts: Dict[int, int] = {}
         self._recognition_last_scan_at: Dict[int, float] = {}
+        self._background_ocr_rows = set()
+        self._recognition_cache = {}
+        self._recognition_lock = threading.Lock()
         self._if_last_trigger_at: Dict[int, float] = {}
-        self._if_trigger_timestamps: list[float] = []
-        self._if_trigger_limit = 5
-        self._if_trigger_window_sec = 1.0
+        self._if_latched: set[int] = set()
+        self._recognition_visibility: dict[ClickAction, bool] = {}
         self._run_started_at = 0.0
         self._tesseract_cmd = self._resolve_tesseract_cmd()
     
@@ -269,11 +269,19 @@ class AutoClicker:
         if self.is_running:
             return
 
+        actions = script.get_actions()
         if self.unity_virtual_mouse:
             if self.use_real_mouse:
                 raise ValueError("Turn off Use real mouse before testing Unity virtual mouse")
-            for action in script.get_actions():
-                if not bool(action.data.get("__normal_enabled", True)):
+            invoked = {
+                idx
+                for rule in actions
+                if rule.type == ClickType.IF and rule.data.get("__normal_enabled", True)
+                and self._if_recognition_source(rule, actions) is not None
+                for idx in self._if_targets(rule, actions)
+            }
+            for idx, action in enumerate(actions):
+                if idx not in invoked and not action.data.get("__normal_enabled", True):
                     continue
                 if action.type in (ClickType.POSITION, ClickType.IMAGE, ClickType.IMAGE_DIRECT):
                     if not action.data.get("target_hwnd"):
@@ -285,8 +293,13 @@ class AutoClicker:
                         raise ValueError("Unsupported Unity action mode")
         
         self.current_script = script
-        actions = script.get_actions()
-        parents = {action.data.get("__parent_runtime_index") for action in actions}
+        # An attached IF observes its OCR source; it is not a sequential child action.
+        parents = {action.data.get("__parent_runtime_index") for action in actions if action.type != ClickType.IF}
+        self._background_ocr_rows = {
+            idx for idx, action in enumerate(actions)
+            if action.type == ClickType.IMAGE_RECOGNITION
+            and idx not in parents and action.data.get("__parent_runtime_index") is None
+        }
         # Keep linked rows in their chain so a child follows its parent in the same cycle.
         self._priority_rows = {
             idx: action for idx, action in enumerate(actions)
@@ -296,7 +309,7 @@ class AutoClicker:
         }
         self._priority_stop = threading.Event()
         self._priority_last_click.clear()
-        self._direct_last_match.clear()
+        self._image_last_match.clear()
         self._invalidate_priority_match()
         self._cycle_had_action = False
         self._terminal_error = ""
@@ -306,10 +319,11 @@ class AutoClicker:
         self._next_action_index = 0
         self._cycle_executed_by_index = {}
         self._pending_runtime_indices = []
-        self._pending_runtime_forced_counts = {}
         self._recognition_last_scan_at = {}
+        self._recognition_cache = {}
         self._if_last_trigger_at = {}
-        self._if_trigger_timestamps = []
+        self._if_latched.clear()
+        self._recognition_visibility = {}
         self._run_started_at = time.time()
         self._notify_status("Starting auto click...")
         
@@ -371,20 +385,24 @@ class AutoClicker:
         actions = self.current_script.get_actions() if self.current_script else []
         if not actions:
             return
-        now = time.time()
         for idx, action in enumerate(actions):
-            if action.type != ClickType.IMAGE_RECOGNITION:
+            if not self.is_running or self.is_paused:
+                return
+            if idx not in self._background_ocr_rows:
                 continue
             if not bool(action.data.get("__normal_enabled", True)):
                 continue
-            interval_ms = max(100, int(action.data.get("delay_ms", self.delay_ms) or self.delay_ms or 0))
-            last_at = float(self._recognition_last_scan_at.get(int(idx), 0.0))
-            if interval_ms > 0 and (now - last_at) * 1000.0 < interval_ms:
+            if not self._can_execute_by_limit(idx, action):
                 continue
-            self._recognition_last_scan_at[int(idx)] = now
+            now = time.monotonic()
+            interval_ms = max(100, self._get_action_delay_ms(action))
+            last_at = self._recognition_last_scan_at.get(idx, -float("inf"))
+            if (now - last_at) * 1000.0 < interval_ms:
+                continue
+            self._recognition_last_scan_at[idx] = now
             try:
-                changed, recognized = self._execute_image_recognition(action, idx, from_polling=True)
-                if changed:
+                changed, recognized = self._execute_image_recognition(action, idx)
+                if changed and recognized:
                     self._action_execution_totals[idx] = int(self._action_execution_totals.get(idx, 0)) + 1
                     self._notify_action_executed(idx)
             except Exception:
@@ -438,10 +456,7 @@ class AutoClicker:
                             frame = self.image_matcher.capture_match_frame(hwnd)
                             frames[hwnd] = (time.monotonic(), frame)
                         _, frame = frames[hwnd]
-                        if action.type == ClickType.IMAGE_DIRECT:
-                            match = self._match_image_direct(action, hwnd, frame)
-                        else:
-                            match = self.image_matcher.match_in_frame(action.data.get("image_path", ""), frame)
+                        match = self._match_image_action(action, hwnd, frame)
                     except (ValueError, OSError, cv2.error, win32gui.error) as exc:
                         AppLogger.debug(f"Priority image scan failed: {exc}")
                         continue
@@ -455,14 +470,14 @@ class AutoClicker:
                     sweep_started = time.monotonic()
             stop.wait(0.01)
 
-    def _match_image_direct(self, action, hwnd, frame):
+    def _match_image_action(self, action, hwnd, frame, *, return_region=False):
         if frame is None:
             return None
         left, top, _, _ = frame[1]
         path = action.data.get("image_path", "")
         key = (action, hwnd, path)
         centers = []
-        last = self._direct_last_match.get(key)
+        last = self._image_last_match.get(key)
         if last is not None:
             centers.append((left + last[0], top + last[1]))
         try:
@@ -476,12 +491,13 @@ class AutoClicker:
                     centers.append(((x1 + x2) // 2, (y1 + y2) // 2))
         except (KeyError, TypeError, ValueError, OverflowError):
             pass  # Older or incomplete rows can still use the full frame.
-        if centers:
-            match = self.image_matcher.match_in_frame(path, frame, search_centers=centers)
-        else:
-            match = self.image_matcher.match_in_frame(path, frame)
+        match_frame = self.image_matcher.match_rect_in_frame if return_region else self.image_matcher.match_in_frame
+        match = match_frame(path, frame, **({"search_centers": centers} if centers else {}))
         if match is not None:
-            self._direct_last_match[key] = (match[0] - left, match[1] - top)
+            x, y = match[:2]
+            if return_region:
+                x, y = (x + match[2]) // 2, (y + match[3]) // 2
+            self._image_last_match[key] = (x - left, y - top)
         return match
 
     def _dispatch_priority_match(self):
@@ -546,18 +562,10 @@ class AutoClicker:
             self._cycle_executed_by_index.clear()
 
         from_pending = False
-        force_pending = False
         will_wrap_cycle = False
         if self._pending_runtime_indices:
             action_index = int(self._pending_runtime_indices.pop(0))
             from_pending = True
-            force_count = int(self._pending_runtime_forced_counts.get(int(action_index), 0))
-            if force_count > 0:
-                force_pending = True
-                if force_count <= 1:
-                    self._pending_runtime_forced_counts.pop(int(action_index), None)
-                else:
-                    self._pending_runtime_forced_counts[int(action_index)] = force_count - 1
             if action_index < 0 or action_index >= len(actions):
                 return
         else:
@@ -577,26 +585,19 @@ class AutoClicker:
             return
 
         try:
-            if not from_pending and action_index in self._priority_rows:
+            if not from_pending and (action_index in self._priority_rows or action_index in self._background_ocr_rows):
                 return
-            if not bool(action.data.get("__normal_enabled", True)):
+            if not from_pending and not action.data.get("__normal_enabled", True):
                 self._cycle_executed_by_index[action_index] = False
                 return
-            if from_pending:
-                if (not force_pending) and (not bool(action.data.get("__invokable_enabled", True))):
-                    self._cycle_executed_by_index[action_index] = False
-                    return
-            else:
-                if not bool(action.data.get("__normal_enabled", True)):
-                    self._cycle_executed_by_index[action_index] = False
-                    return
 
             if not self._can_execute_by_limit(action_index, action):
-                self._cycle_executed_by_index[action_index] = False
+                if not from_pending:
+                    self._cycle_executed_by_index[action_index] = False
                 return
 
             parent_runtime_index = action.data.get("__parent_runtime_index")
-            if parent_runtime_index is not None:
+            if not from_pending and parent_runtime_index is not None:
                 try:
                     pidx = int(parent_runtime_index)
                 except Exception:
@@ -614,12 +615,13 @@ class AutoClicker:
             elif action.type == ClickType.IMAGE_DIRECT:
                 executed = self._execute_image_direct_click(action)
             elif action.type == ClickType.IMAGE_RECOGNITION:
-                changed, recognized = self._execute_image_recognition(action, action_index, from_polling=False)
+                _, recognized = self._execute_image_recognition(action, action_index, invoked_by_if=from_pending)
                 executed = bool(recognized)
             elif action.type == ClickType.IF:
                 # IF rows are processed by _process_if_triggers with priority/cooldown.
                 executed = False
-            self._cycle_executed_by_index[action_index] = bool(executed)
+            if not from_pending:
+                self._cycle_executed_by_index[action_index] = bool(executed)
 
             if executed:
                 self._cycle_had_action = True
@@ -641,9 +643,11 @@ class AutoClicker:
             if self.is_paused or (not self.is_running):
                 return
         except _BackgroundInputInterrupted:
-            self._cycle_executed_by_index[action_index] = False
+            if not from_pending:
+                self._cycle_executed_by_index[action_index] = False
         except Exception as e:
-            self._cycle_executed_by_index[action_index] = False
+            if not from_pending:
+                self._cycle_executed_by_index[action_index] = False
             self._notify_status(f"Error executing action: {e}")
         finally:
             if will_wrap_cycle and not from_pending:
@@ -660,7 +664,8 @@ class AutoClicker:
         for idx, action in enumerate(actions):
             if action.type != ClickType.IF:
                 continue
-            if not bool(action.data.get("__normal_enabled", True)):
+            if not action.data.get("__normal_enabled", True):
+                self._if_latched.discard(idx)
                 continue
             if not self._can_execute_by_limit(idx, action):
                 continue
@@ -674,95 +679,70 @@ class AutoClicker:
         for _prio, idx, action in candidates:
             if not self.is_running or self.is_paused:
                 break
-            cooldown_ms = int(action.data.get("if_cooldown_ms", 500) or 0)
-            last = float(self._if_last_trigger_at.get(int(idx), 0.0))
-            if cooldown_ms > 0 and (now - last) * 1000.0 < cooldown_ms:
+            source = self._if_recognition_source(action, actions)
+            if source is None:
                 continue
-
-            condition_type = str(action.data.get("if_condition_type", "image_visible")).strip().lower()
-            cond_raw = False
-            if condition_type == "ocr_compare":
-                cond_raw = self._evaluate_if_ocr_condition(action, actions)
+            condition = action.data.get("if_condition_type", "image_visible")
+            if condition == "ocr_compare":
+                result = self._evaluate_if_ocr_condition(source, action)
+            elif condition == "image_visible":
+                result = self._recognition_visibility.get(source)
             else:
-                cond_raw = self._evaluate_if_image_visible_condition(action)
-
-            mode = str(action.data.get("if_mode", "if")).strip().lower()
-            cond_ok = bool(cond_raw) if mode != "if_not" else (not bool(cond_raw))
-            if not cond_ok:
+                continue
+            if result is None:
                 continue
 
-            # Anti-loop guard: too many IF triggers in short window => stop.
-            ts_now = time.time()
-            self._if_trigger_timestamps = [t for t in self._if_trigger_timestamps if (ts_now - t) <= self._if_trigger_window_sec]
-            self._if_trigger_timestamps.append(ts_now)
-            if len(self._if_trigger_timestamps) > int(self._if_trigger_limit):
-                self.is_running = False
-                self._notify_status("Stopped: IF anti-loop guard triggered (>5 triggers/sec)")
-                return
+            satisfied = not result if action.data.get("if_mode") == "if_not" else result
+            if not satisfied:
+                self._if_latched.discard(idx)
+                continue
+            if idx in self._if_latched:
+                continue
+            cooldown = int(action.data.get("if_cooldown_ms", 500) or 0) / 1000
+            if now - self._if_last_trigger_at.get(idx, -float("inf")) < cooldown:
+                continue
 
-            self._if_last_trigger_at[int(idx)] = ts_now
-            self._action_execution_totals[idx] = int(self._action_execution_totals.get(idx, 0)) + 1
+            then_action = action.data.get("then_action", "run_branch")
+            targets = self._if_targets(action, actions)
+            if not targets and then_action != "stop":
+                continue
+
+            self._if_latched.add(idx)
+            self._if_last_trigger_at[idx] = now
+            self._action_execution_totals[idx] = self._action_execution_totals.get(idx, 0) + 1
             self._notify_action_executed(idx)
 
-            then_action = str(action.data.get("then_action", "run_branch")).strip().lower()
-            source_name = str(action.data.get("source_action_name", "source"))
+            # Existing scripts may still contain a Stop rule.
             if then_action == "stop":
                 self.is_running = False
-                self._notify_status(f"Stopped by IF rule: {source_name}")
+                self._notify_status(f"Stopped by IF rule: {action.data.get('source_action_name', 'source')}")
                 return
 
-            if then_action == "run_action":
-                ra_idx = action.data.get("__run_action_runtime_index")
-                try:
-                    ra = int(ra_idx)
-                except Exception:
-                    ra = None
-                if ra is not None and 0 <= ra < len(actions):
-                    self._pending_runtime_indices.append(int(ra))
-                    self._notify_status("IF triggered: run action now (1 step)")
-                continue
+            self._pending_runtime_indices.extend(targets)
+            self._notify_status(f"IF triggered: queued {len(targets)} action(s)")
 
-            run_indices = action.data.get("__run_branch_runtime_indices") or []
-            queue = []
-            for ridx in run_indices:
-                try:
-                    ri = int(ridx)
-                except Exception:
-                    continue
-                if 0 <= ri < len(actions):
-                    queue.append(ri)
-            if queue:
-                if not bool(action.data.get("__run_branch_group_enabled", True)):
-                    for ri in queue:
-                        self._pending_runtime_forced_counts[int(ri)] = int(self._pending_runtime_forced_counts.get(int(ri), 0)) + 1
-                # Run target branch immediately, then continue previous flow.
-                self._pending_runtime_indices.extend(queue)
-                self._notify_status(f"IF triggered: run branch now ({len(queue)} step(s))")
-
-    def _evaluate_if_image_visible_condition(self, action: ClickAction) -> bool:
-        """Evaluate IF condition based on image visibility."""
-        image_path = str(action.data.get("__if_image_path", "") or "")
-        if not image_path or (not os.path.exists(image_path)):
-            return False
-        target_hwnd = action.data.get("target_hwnd")
-        target_title = action.data.get("target_title", "")
-        is_found = False
-        if target_hwnd is not None:
-            try:
-                th = int(target_hwnd)
-                ok, error = self._validate_target_window(th)
-                if not ok:
-                    self._stop_due_to_target_error(error, target_title)
-                    return False
-                is_found = self.image_matcher.find_image_in_window(image_path, th) is not None
-            except Exception:
-                is_found = False
+    @staticmethod
+    def _if_targets(rule, actions):
+        mode = rule.data.get("then_action", "run_branch")
+        if mode == "run_action":
+            indices = [rule.data.get("__run_action_runtime_index")]
+        elif mode == "run_branch":
+            indices = rule.data.get("__run_branch_runtime_indices") or []
         else:
-            try:
-                is_found = self.image_matcher.find_image(image_path) is not None
-            except Exception:
-                is_found = False
-        return bool(is_found)
+            return []
+        return [
+            idx for idx in indices
+            if isinstance(idx, int) and 0 <= idx < len(actions) and actions[idx].type != ClickType.IF
+        ]
+
+    @staticmethod
+    def _if_recognition_source(rule, actions):
+        idx = rule.data.get("__if_source_runtime_index")
+        if isinstance(idx, int) and 0 <= idx < len(actions):
+            source = actions[idx]
+            if source.type == ClickType.IMAGE_RECOGNITION and source.data.get("__normal_enabled", True):
+                return source
+        return None
 
     def _parse_numeric_value(self, text: str) -> Optional[float]:
         """Parse a numeric value from OCR text."""
@@ -786,33 +766,25 @@ class AutoClicker:
         except Exception:
             return None
 
-    def _evaluate_if_ocr_condition(self, action: ClickAction, actions: list[ClickAction]) -> bool:
-        """Evaluate IF condition from IMAGE_RECOGNITION value."""
-        src_idx = action.data.get("__if_source_runtime_index")
-        try:
-            si = int(src_idx)
-        except Exception:
-            return False
-        if si < 0 or si >= len(actions):
-            return False
-        src_action = actions[si]
-        if src_action.type != ClickType.IMAGE_RECOGNITION:
-            return False
+    def _evaluate_if_ocr_condition(self, src_action: ClickAction, rule: ClickAction) -> Optional[bool]:
+        """Return None when OCR cannot supply a comparable value."""
+        if src_action.data.get("last_recognition_status") != "ok":
+            return None
         last_at = float(src_action.data.get("last_recognized_at", 0.0) or 0.0)
         if last_at <= float(self._run_started_at):
             # Source OCR has not produced a fresh value in this Start run yet.
-            return False
+            return None
 
         actual = str(src_action.data.get("last_recognized_value", "") or "")
-        cmp_val = str(action.data.get("if_ocr_compare_value", "") or "")
-        val_type = str(action.data.get("if_ocr_value_type", "number")).strip().lower()
-        op = str(action.data.get("if_ocr_operator", "eq")).strip().lower()
+        cmp_val = str(rule.data.get("if_ocr_compare_value", "") or "")
+        val_type = str(rule.data.get("if_ocr_value_type", "number")).strip().lower()
+        op = str(rule.data.get("if_ocr_operator", "eq")).strip().lower()
 
         if val_type == "number":
             a = self._parse_numeric_value(actual)
             b = self._parse_numeric_value(cmp_val)
             if a is None or b is None:
-                return False
+                return None
             if op == "gt":
                 return a > b
             if op == "gte":
@@ -963,10 +935,8 @@ class AutoClicker:
         
         if match_pos is not None or os.path.exists(image_path):
             if match_pos is None:
-                if target_hwnd is not None:
-                    match_pos = self.image_matcher.find_image_in_window(image_path, target_hwnd)
-                else:
-                    match_pos = self.image_matcher.find_image(image_path)
+                frame = self.image_matcher.capture_match_frame(target_hwnd)
+                match_pos = self._match_image_action(action, target_hwnd, frame)
             
             if match_pos:
                 # Preferred behavior: image is a trigger condition,
@@ -1156,7 +1126,7 @@ class AutoClicker:
         
         if match_pos is None:
             frame = self.image_matcher.capture_match_frame(target_hwnd)
-            match_pos = self._match_image_direct(action, target_hwnd, frame)
+            match_pos = self._match_image_action(action, target_hwnd, frame)
         
         if not match_pos:
             self._notify_status(f"Image not found: {os.path.basename(image_path)}")
@@ -1215,38 +1185,6 @@ class AutoClicker:
             )
             return True
 
-    def _match_template_region(self, template_path: str, target_hwnd: Optional[int] = None) -> Optional[Tuple[int, int, int, int]]:
-        """Find matched template region as screen rect (x1, y1, x2, y2)."""
-        if not os.path.exists(template_path):
-            return None
-        template = cv2.imread(template_path)
-        if template is None:
-            return None
-        th, tw = template.shape[:2]
-
-        if target_hwnd is not None:
-            captured = self.image_matcher._capture_window_image(int(target_hwnd))
-            if captured is None:
-                return None
-            window_image, (left, top, _, _) = captured
-            result = cv2.matchTemplate(window_image, template, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(result)
-            if max_val < float(self.image_matcher.confidence):
-                return None
-            x1 = int(left + max_loc[0])
-            y1 = int(top + max_loc[1])
-            return x1, y1, int(x1 + tw), int(y1 + th)
-
-        screenshot = ImageGrab.grab()
-        screenshot_cv = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
-        result = cv2.matchTemplate(screenshot_cv, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(result)
-        if max_val < float(self.image_matcher.confidence):
-            return None
-        x1 = int(max_loc[0])
-        y1 = int(max_loc[1])
-        return x1, y1, int(x1 + tw), int(y1 + th)
-
     def _resolve_tesseract_cmd(self) -> Optional[str]:
         """Resolve tesseract executable path with bundled-first strategy."""
         if pytesseract is None:
@@ -1288,104 +1226,120 @@ class AutoClicker:
                 continue
         return None
 
-    def _ocr_region_text(self, x1: int, y1: int, x2: int, y2: int) -> Tuple[bool, str]:
-        """Run OCR on screen region; returns (ok, text_or_reason)."""
+    def _ocr_region_text(self, region_image, language: str) -> Tuple[bool, str]:
+        """Read the pixels from the original capture, with padding around small text."""
         if pytesseract is None:
-            return False, "OCR unavailable: install `pytesseract` and Tesseract OCR"
+            return False, "OCR unavailable: install pytesseract and Tesseract OCR"
         if not self._tesseract_cmd:
-            # Re-check in case user copied bundled OCR after app started.
             self._tesseract_cmd = self._resolve_tesseract_cmd()
         if not self._tesseract_cmd:
             return False, "OCR engine not found. Put Tesseract in resource/tesseract or install system Tesseract."
         try:
-            if x2 <= x1 or y2 <= y1:
-                return False, "OCR failed: invalid region"
-            img = ImageGrab.grab(bbox=(int(x1), int(y1), int(x2), int(y2))).convert("RGB")
-            lang = str(self.ocr_language or "eng+vie").strip() or "eng+vie"
-            raw_text = pytesseract.image_to_string(img, lang=lang, config="--psm 6")
-            text = " ".join(str(raw_text or "").split())
-            return True, text
-        except Exception as e:
-            return False, f"OCR failed: {e}"
+            gray = cv2.cvtColor(region_image, cv2.COLOR_BGR2GRAY)
+            if int(np.ptp(gray)) < 5:
+                return True, ""
+            height = gray.shape[0]
+            if height < 64:
+                scale = min(3.0, 64 / height)
+                gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            # Use the crop edges to choose the background polarity and pad clipped text.
+            edges = np.concatenate((gray[0], gray[-1], gray[:, 0], gray[:, -1]))
+            background = int(np.median(edges))
+            if background < 128:
+                gray = cv2.bitwise_not(gray)
+                background = 255 - background
+            gray = cv2.copyMakeBorder(gray, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=background)
+            raw_text = pytesseract.image_to_string(gray, lang=language, config="--psm 6", timeout=3)
+            return True, " ".join(str(raw_text or "").split())
+        except Exception as exc:
+            return False, f"OCR failed: {exc}"
 
-    def _execute_image_recognition(self, action: ClickAction, action_index: int, from_polling: bool = False) -> Tuple[bool, bool]:
-        """Recognize text from matched image region and push value to row detail.
+    def _recorded_ocr_region(self, action, hwnd, origin):
+        """Recover the recorded text area when changing text no longer matches its template."""
+        try:
+            x1, y1, x2, y2 = (int(action.data[f"region_{edge}"]) for edge in ("x1", "y1", "x2", "y2"))
+            relative = action.data.get("region_window_center") if hwnd is not None else None
+            if relative is not None:
+                cx, cy = map(int, relative)
+                dx = origin[0] + cx - (x1 + x2) // 2
+                dy = origin[1] + cy - (y1 + y2) // 2
+                return x1 + dx, y1 + dy, x2 + dx, y2 + dy
+            return x1, y1, x2, y2
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
 
-        Returns (changed, recognized_ok).
-        """
+    def _execute_image_recognition(self, action: ClickAction, action_index: int, *, invoked_by_if=False) -> Tuple[bool, bool]:
+        """Locate and read an OCR region from one captured frame."""
         image_path = action.data.get("image_path", "")
         target_hwnd = action.data.get("target_hwnd")
         target_title = action.data.get("target_title", "")
-        prev_value = str(action.data.get("last_recognized_value", "") or "")
-        prev_status = str(action.data.get("last_recognition_status", "") or "")
+        cache = self._recognition_cache
+        visibility = self._recognition_visibility
 
-        if not image_path or not os.path.exists(image_path):
-            msg = f"Image file not found: {image_path}"
-            action.data["last_recognized_value"] = ""
-            action.data["last_recognition_status"] = msg
-            changed = (prev_value != "") or (prev_status != msg)
-            if changed:
-                self._notify_action_detail_changed(action_index, f"ERROR::{msg}")
-                self._notify_status(msg)
-            return changed, False
+        with self._recognition_lock:
+            if (cache is not self._recognition_cache or not self.is_running or self.is_paused
+                    or (not invoked_by_if and not action.data.get("__normal_enabled", True))):
+                return False, False
+            prev_value = str(action.data.get("last_recognized_value", "") or "")
+            prev_status = str(action.data.get("last_recognition_status", "") or "")
+            region = None
+            crop = None
+            result = ""
+            if not image_path or not os.path.exists(image_path):
+                visibility.pop(action, None)
+                result = f"Image file not found: {image_path}"
+            else:
+                if target_hwnd is not None:
+                    target_hwnd = int(target_hwnd)
+                    ok, error = self._validate_target_window(target_hwnd)
+                    if not ok:
+                        self._stop_due_to_target_error(error, target_title)
+                        return False, False
 
-        if target_hwnd is not None:
-            try:
-                target_hwnd = int(target_hwnd)
-            except Exception:
-                target_hwnd = None
-        if target_hwnd is not None:
-            ok, error = self._validate_target_window(target_hwnd)
-            if not ok:
-                self._stop_due_to_target_error(error, target_title)
+                captured = self.image_matcher.capture_match_frame(target_hwnd)
+                if captured is None:
+                    visibility.pop(action, None)
+                else:
+                    frame, (left, top, right, bottom) = captured
+                    region = self._match_image_action(action, target_hwnd, captured, return_region=True)
+                    visibility[action] = region is not None
+                    if region is None:
+                        region = self._recorded_ocr_region(action, target_hwnd, (left, top))
+                    if region is not None:
+                        x1, y1, x2, y2 = region
+                        if left <= x1 < x2 <= right and top <= y1 < y2 <= bottom:
+                            crop = frame[y1 - top:y2 - top, x1 - left:x2 - left]
+                if crop is None or crop.size == 0:
+                    result = "Could not capture OCR target" if captured is None else "OCR region not found in target"
+
+            ok = False
+            if not result:
+                language = str(self.ocr_language or "eng+vie").strip() or "eng+vie"
+                previous = cache.get(action)
+                if previous is not None and previous[0] == language and np.array_equal(previous[1], crop):
+                    ok, result = True, previous[2]
+                else:
+                    ok, result = self._ocr_region_text(crop, language)
+                    if ok:
+                        cache[action] = (language, crop.copy(), result)
+                if ok and not result:
+                    ok, result = False, "OCR: no text recognized"
+
+            if cache is not self._recognition_cache or not self.is_running or self.is_paused:
+                return False, False
+            if (not invoked_by_if and not action.data.get("__normal_enabled", True)):
                 return False, False
 
-        region = self._match_template_region(str(image_path), target_hwnd)
-        if region is None:
-            rx1 = action.data.get("region_x1")
-            ry1 = action.data.get("region_y1")
-            rx2 = action.data.get("region_x2")
-            ry2 = action.data.get("region_y2")
-            if None not in (rx1, ry1, rx2, ry2):
-                try:
-                    region = (int(rx1), int(ry1), int(rx2), int(ry2))
-                except Exception:
-                    region = None
-            if region is None:
-                msg = f"Image not found: {os.path.basename(image_path)}"
-                action.data["last_recognized_value"] = ""
-                action.data["last_recognition_status"] = msg
-                changed = (prev_value != "") or (prev_status != msg)
-                if changed:
-                    self._notify_action_detail_changed(action_index, f"ERROR::{msg}")
-                    self._notify_status(msg)
-                return changed, False
-
-        ok, text_or_reason = self._ocr_region_text(*region)
-        if not ok:
-            action.data["last_recognized_value"] = ""
-            action.data["last_recognition_status"] = text_or_reason
-            changed = (prev_value != "") or (prev_status != str(text_or_reason))
+            value = result if ok else ""
+            status = "ok" if ok else result
+            action.data.update(last_recognized_value=value, last_recognition_status=status,
+                               last_recognized_at=time.time() if ok else 0.0)
+            changed = prev_value != value or prev_status != status
             if changed:
-                self._notify_action_detail_changed(action_index, f"ERROR::{text_or_reason}")
-                self._notify_status(text_or_reason)
-            return changed, False
+                self._notify_action_detail_changed(action_index, f"VALUE::{value}" if ok else f"ERROR::{status}")
+                self._notify_status(f"OCR: '{value}'" if ok else status)
+            return changed, ok
 
-        recognized = str(text_or_reason or "")
-        action.data["last_recognized_value"] = recognized
-        action.data["last_recognition_status"] = "ok"
-        action.data["last_recognized_at"] = time.time()
-        x1, y1, x2, y2 = region
-        msg = (
-            f"OCR: '{recognized}'" if recognized else "OCR: (empty)"
-        )
-        msg = f"{msg} @ ({x1}, {y1}, {max(0, x2 - x1)}x{max(0, y2 - y1)})"
-        changed = (prev_value != recognized) or (prev_status != "ok")
-        if changed:
-            self._notify_action_detail_changed(action_index, f"VALUE::{recognized}")
-            self._notify_status(msg)
-        return changed, True
-    
     def _validate_target_window(self, hwnd: int) -> Tuple[bool, str]:
         """Validate target window state before background click."""
         if not win32gui.IsWindow(hwnd):

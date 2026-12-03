@@ -84,59 +84,19 @@ class ImageConfirmationDialog(QDialog):
 
 
 class ClickPositionDialog(QDialog):
-    """Dialog to ask user to position mouse for click location"""
-    
-    position_confirmed = pyqtSignal()
-    recording_cancelled = pyqtSignal()
-    
+    """Show how to pick the point while the target overlay captures the click."""
+
     def __init__(self, image_num: int, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Set Click Position for Image {image_num}")
-        self.setModal(False)  # Non-modal so keyboard listener can still work
-        self.setMinimumWidth(500)
-        try:
-            if parent and hasattr(parent, "is_always_on_top_enabled") and parent.is_always_on_top_enabled():
-                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        except Exception:
-            pass
-        
-        layout = QVBoxLayout()
-        
-        # Instructions
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        layout = QVBoxLayout(self)
         instructions = QLabel(
-            f"Image {image_num} captured!\n\n"
-            "Now position your mouse at the click location and press PAGE UP to record Left Click.\n"
-            "Press PAGE DOWN to choose advanced action and record.\n"
-            "You can click anywhere on the screen - it doesn't have to be on the image.\n\n"
-            "Press ESC to cancel recording."
+            "Click in the target to set the action position.\n"
+            "Left click records a left click. Right click opens the action menu."
         )
+        instructions.setWordWrap(True)
         layout.addWidget(instructions)
-        
-        # Info label
-        self.info_label = QLabel("Waiting for PAGE UP...")
-        layout.addWidget(self.info_label)
-        
-        # Close button
-        btn_close = QPushButton("Close This Dialog (still recording)")
-        btn_close.clicked.connect(self.on_close_clicked)
-        layout.addWidget(btn_close)
-        
-        self.setLayout(layout)
-    
-    def on_close_clicked(self):
-        """User clicked close button"""
-        self.close()
-    
-    def update_position(self, x: int, y: int, mouse_button: str = "left"):
-        """Update display with recorded position"""
-        button_label = "RIGHT" if str(mouse_button).lower() == "right" else "LEFT"
-        self.info_label.setText(f"OK - {button_label} position recorded: ({x}, {y})")
-        self.position_confirmed.emit()
-        # Auto-close after position confirmed
-        self.accept()
-    
-    def on_recording_cancelled(self):
-        """Recording was cancelled with ESC"""
-        self.recording_cancelled.emit()
-        self.reject()
-
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        layout.addWidget(cancel, alignment=Qt.AlignmentFlag.AlignRight)

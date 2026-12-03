@@ -14,6 +14,24 @@ from src.image_matcher import ImageMatcher
 
 
 class ImageDirectSchedulingTests(unittest.TestCase):
+    def test_image_based_uses_local_search_but_clicks_the_recorded_point(self):
+        engine = AutoClicker()
+        rng = np.random.default_rng(33)
+        frame = rng.integers(0, 256, (420, 600, 3), dtype=np.uint8)
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'template.png')
+            self.assertTrue(cv2.imwrite(path, frame[100:120, 100:130]))
+            action = ClickAction(ClickType.IMAGE, target_hwnd=123, image_path=path,
+                                 region_window_center=(115, 110), click_client_x=350, click_client_y=280)
+            capture = frame, (-800, 40, -200, 460)
+            with patch.object(engine, '_validate_target_window', return_value=(True, '')), \
+                 patch.object(engine.image_matcher, 'capture_match_frame', return_value=capture), \
+                 patch('src.image_matcher.cv2.matchTemplate', wraps=cv2.matchTemplate) as compare, \
+                 patch.object(engine, '_post_click_client') as click:
+                self.assertTrue(engine._execute_image_click(action))
+            self.assertEqual([call.args[0].shape[:2] for call in compare.call_args_list], [(148, 158)])
+            self.assertEqual(click.call_args.args[:3], (123, 350, 280))
+
     def test_mixed_priority_rows_run_in_rank_order_before_repeating(self):
         engine = AutoClicker(priority_cooldown_ms=0)
         script = ClickScript()
@@ -75,13 +93,14 @@ class ImageDirectSchedulingTests(unittest.TestCase):
     def test_if_queues_actions_in_priority_order(self):
         engine = AutoClicker()
         engine.is_running = True
+        source = ClickAction(ClickType.IMAGE_RECOGNITION)
         actions = [
             ClickAction(ClickType.IF, priority_level=rank, then_action="run_action",
-                        __run_action_runtime_index=idx)
+                        __if_source_runtime_index=6, __run_action_runtime_index=idx)
             for rank, idx in ((3, 3), (1, 4), (2, 5))
-        ] + [ClickAction(ClickType.POSITION) for _ in range(3)]
-        with patch.object(engine, "_evaluate_if_image_visible_condition", return_value=True):
-            engine._process_if_triggers(actions)
+        ] + [ClickAction(ClickType.POSITION) for _ in range(3)] + [source]
+        engine._recognition_visibility[source] = True
+        engine._process_if_triggers(actions)
         self.assertEqual(engine._pending_runtime_indices, [4, 5, 3])
 
     def test_search_uses_small_region_then_recovers_when_image_moves(self):
@@ -99,17 +118,17 @@ class ImageDirectSchedulingTests(unittest.TestCase):
             self.assertTrue(cv2.imwrite(path, template))
             action = ClickAction(ClickType.IMAGE_DIRECT, image_path=path, region_window_center=(115, 110))
             with patch('src.image_matcher.cv2.matchTemplate', wraps=cv2.matchTemplate) as compare:
-                self.assertEqual(engine._match_image_direct(action, 123, captured(-800, 40, 100, 100)), (-685, 150))
+                self.assertEqual(engine._match_image_action(action, 123, captured(-800, 40, 100, 100)), (-685, 150))
                 self.assertEqual([call.args[0].shape[:2] for call in compare.call_args_list], [(148, 158)])
                 compare.reset_mock()
 
                 # A successful full scan updates the hint when the image changes position.
-                self.assertEqual(engine._match_image_direct(action, 123, captured(-800, 40, 440, 320)), (-345, 370))
+                self.assertEqual(engine._match_image_action(action, 123, captured(-800, 40, 440, 320)), (-345, 370))
                 self.assertEqual([call.args[0].shape[:2] for call in compare.call_args_list], [(148, 158), (420, 600)])
                 compare.reset_mock()
 
                 # The hint follows the target when it moves to another screen position.
-                self.assertEqual(engine._match_image_direct(action, 123, captured(80, 30, 440, 320)), (535, 360))
+                self.assertEqual(engine._match_image_action(action, 123, captured(80, 30, 440, 320)), (535, 360))
                 self.assertEqual([call.args[0].shape[:2] for call in compare.call_args_list], [(148, 158)])
 
     def test_recorded_template_matches_target_frame_on_negative_monitor(self):

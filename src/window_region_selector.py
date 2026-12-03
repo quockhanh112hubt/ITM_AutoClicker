@@ -6,7 +6,7 @@ import win32con
 from typing import Callable, Optional
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtCore import Qt, QRect, QPoint, pyqtSignal
-from PyQt6.QtGui import QPainter, QPen, QColor, QBrush, QFont
+from PyQt6.QtGui import QCursor, QGuiApplication, QPainter, QPen, QColor, QBrush, QFont
 from src.logger import AppLogger
 
 
@@ -199,3 +199,102 @@ class WindowRegionSelector(QWidget):
             
             if self.on_region_selected:
                 self.on_region_selected(global_x1, global_y1, global_x2, global_y2)
+
+
+class ClickPositionOverlay(WindowRegionSelector):
+    """Intercept a fresh left or right click before it reaches the target."""
+    position_selected = pyqtSignal(int, int, bool)
+    drop_selected = pyqtSignal(int, int)
+    selection_cancelled = pyqtSignal()
+
+    def __init__(self, window_hwnd):
+        super().__init__(window_hwnd)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._pressed_button = Qt.MouseButton.NoButton
+        self._last_click_point = None
+        self._drag_anchor = None
+        self._drop_pointer = None
+
+    def begin_drag(self, screen_start=None):
+        if screen_start is None:
+            self._drag_anchor = self._last_click_point
+        elif QGuiApplication.platformName() == "windows":
+            x, y = win32gui.ScreenToClient(int(self.winId()), screen_start)
+            scale = self.devicePixelRatioF()
+            self._drag_anchor = QPoint(round(x / scale), round(y / scale))
+        else:
+            self._drag_anchor = self.mapFromGlobal(QPoint(*screen_start))
+        self._drop_pointer = self.mapFromGlobal(QCursor.pos())
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_anchor is not None:
+            self._drop_pointer = self.mapFromGlobal(event.globalPosition().toPoint())
+            self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.selection_cancelled.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drag_anchor is None or self._drop_pointer is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#08263c"), 5))
+        painter.drawLine(self._drag_anchor, self._drop_pointer)
+        painter.setPen(QPen(QColor("#71dcff"), 2))
+        painter.drawLine(self._drag_anchor, self._drop_pointer)
+        for point, label, dx in ((self._drag_anchor, "Drag", -58), (self._drop_pointer, "Drop", 10)):
+            painter.setPen(QPen(QColor("#08263c"), 2))
+            painter.setBrush(QColor("#71dcff"))
+            painter.drawEllipse(point, 5, 5)
+            x = max(0, min(self.width() - 48, point.x() + dx))
+            y = max(0, min(self.height() - 22, point.y() - 26))
+            tag = QRect(x, y, 48, 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#08263c"))
+            painter.drawRoundedRect(tag, 4, 4)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, label)
+        painter.end()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._pressed_button = Qt.MouseButton.NoButton
+        if QGuiApplication.platformName() == "windows":
+            # The Win32 client coordinates used to record actions are physical pixels.
+            win32gui.SetWindowPos(
+                int(self.winId()), win32con.HWND_TOPMOST,
+                self.window_x1, self.window_y1, self.window_width, self.window_height,
+                win32con.SWP_NOACTIVATE,
+            )
+
+    def mousePressEvent(self, event):
+        self._pressed_button = event.button()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        button = event.button()
+        pressed = self._pressed_button
+        self._pressed_button = Qt.MouseButton.NoButton
+        event.accept()
+        if button != pressed or button not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            return
+        global_point = event.globalPosition().toPoint()
+        point = self.mapFromGlobal(global_point)
+        if not self.rect().contains(point):
+            return
+        if QGuiApplication.platformName() == "windows":
+            x, y = win32gui.GetCursorPos()
+        else:
+            x, y = global_point.x(), global_point.y()
+        if self._drag_anchor is not None:
+            if button == Qt.MouseButton.LeftButton:
+                self.drop_selected.emit(x, y)
+        else:
+            self._last_click_point = point
+            self.position_selected.emit(x, y, button == Qt.MouseButton.RightButton)

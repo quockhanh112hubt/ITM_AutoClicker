@@ -22,10 +22,12 @@ from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QEvent
 from PyQt6.QtGui import QFont, QPixmap, QIcon, QCursor, QColor, QBrush, QGuiApplication, QPainter, QPainterPath, QPen, QPalette
 from src.click_script import ClickScript, ClickAction, ClickType
 from src.config import Config
+from src.constants import DEFAULT_DRAG_MS
 from src.auto_clicker import AutoClicker
 from src.keyboard_listener import KeyboardListener
 from src.image_recording_manager import ImageRecordingManager
 from src.window_picker import WindowPickerDialog, Window, WindowPicker
+from src.window_region_selector import ClickPositionOverlay
 from src.action_options import choose_advanced_action, choose_advanced_action_by_choice
 from src.ui.dialogs import SettingsDialog
 from src.ui.recorders import PositionRecorder, ImageRecorder
@@ -183,6 +185,7 @@ class MainWindow(QMainWindow):
         self.image_recording_manager = None
         self.pending_image_action_type = ClickType.IMAGE
         self.pending_branch_index: int | None = None
+        self._quick_drag_overlay: ClickPositionOverlay | None = None
         self._active_action_tool_button: QToolButton | None = None
         self._action_tool_buttons: list[QToolButton] = []
         self._advanced_action_toolbar_widget: QWidget | None = None
@@ -876,7 +879,6 @@ class MainWindow(QMainWindow):
         self.btn_save_top.setToolTip("Save current script list to JSON file.")
         self.btn_float = QPushButton("Float")
         self.btn_float.clicked.connect(self._show_floating_window)
-        self.btn_float.setToolTip("Collapse to floating Start/Stop panel. Hotkey: F9")
         target_layout.addWidget(target_title)
         target_layout.addWidget(self.target_info_label)
         target_layout.addStretch()
@@ -959,8 +961,8 @@ class MainWindow(QMainWindow):
         self.btn_tool_image.setMinimumWidth(110)
         self.btn_tool_image.setMinimumHeight(56)
         self.btn_tool_image.setToolTip(
-            "Record IMAGE-based actions.\n"
-            "Program detects image, then performs action at recorded click position."
+            "Select an image region, then left-click the action position or right-click for more actions.\n"
+            "Recording finishes after adding the action."
         )
         if self._icons.get("image") and not self._icons.get("image").isNull():
             self.btn_tool_image.setIcon(self._icons.get("image"))
@@ -1006,7 +1008,7 @@ class MainWindow(QMainWindow):
         self.btn_tool_image_recognition.setMinimumWidth(128)
         self.btn_tool_image_recognition.setMinimumHeight(56)
         self.btn_tool_image_recognition.setToolTip(
-            "Record IMAGE RECOGNITION action.\n"
+            "Select an image region to add an Image Recognition action and finish recording.\n"
             "Program detects the selected image area and reads text value from it."
         )
         if self._icons.get("image_recognition") and not self._icons.get("image_recognition").isNull():
@@ -1095,7 +1097,10 @@ class MainWindow(QMainWindow):
         ]
         for choice_name, icon_key, tooltip_text in quick_actions:
             btn = DragCreateToolButton(choice_name)
-            btn.setToolTip(f"{tooltip_text}: drag and drop to create action at drop position.")
+            if choice_name == "Drag Drop":
+                btn.setToolTip("Drag this button to the start point, then left-click the drop point.")
+            else:
+                btn.setToolTip(f"{tooltip_text}: drag and drop to create action at drop position.")
             btn.setAutoRaise(False)
             btn.setFixedHeight(toolbar_h)
             btn.setFixedWidth(toolbar_h + 8)
@@ -1536,6 +1541,12 @@ class MainWindow(QMainWindow):
             "Keep main window and child dialogs above other windows."
         )
         runtime_layout.addWidget(self.always_on_top_checkbox)
+
+        self.close_to_tray_checkbox = QCheckBox("Close to system tray")
+        self.close_to_tray_checkbox.setChecked(bool(self.config.get("close_to_tray", False)))
+        self.close_to_tray_checkbox.setToolTip("Keep the app running in the system tray when closing the main window.")
+        self.close_to_tray_checkbox.toggled.connect(lambda checked: self.config.set("close_to_tray", checked))
+        runtime_layout.addWidget(self.close_to_tray_checkbox)
         layout.addWidget(runtime_card)
 
         layout.addStretch()
@@ -1767,6 +1778,8 @@ class MainWindow(QMainWindow):
 
     def update_table(self):
         """Update tree list for script branches/actions."""
+        self._ensure_if_branch_ids()
+        self._attach_if_rules_to_sources()
         self._updating_table = True
         try:
             preferred_branch = self._get_selected_branch_index(require_selection=False)
@@ -1828,6 +1841,10 @@ class MainWindow(QMainWindow):
                         | Qt.ItemFlag.ItemIsDragEnabled
                         | Qt.ItemFlag.ItemIsDropEnabled
                     )
+                    if action.type == ClickType.IF:
+                        action_item.setFlags(action_item.flags() & ~(
+                            Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled
+                        ))
                     action_item.setCheckState(
                         0,
                         Qt.CheckState.Checked if entry.get("enabled", True) else Qt.CheckState.Unchecked
@@ -1954,6 +1971,8 @@ class MainWindow(QMainWindow):
             return
         if self._screen_record_armed:
             self._cancel_recording_for_action_switch()
+        if self._quick_drag_overlay is not None:
+            self._cancel_quick_drag()
 
         if self._active_action_tool_button is source_button and self._is_recording_active():
             source_button.setChecked(True)
@@ -2004,6 +2023,9 @@ class MainWindow(QMainWindow):
 
     def _cancel_recording_for_action_switch(self):
         """Auto-ESC current recording flow when switching action button."""
+        if self._quick_drag_overlay is not None:
+            self._cancel_quick_drag()
+            return
         if self._screen_recording_active:
             self._stop_screen_recording()
             return
@@ -2406,12 +2428,84 @@ class MainWindow(QMainWindow):
             self.statusBar.showMessage("Select a branch first")
             return
 
+        target = self._current_target_info()
+        if choice_name == "Drag Drop":
+            if not self.auto_clicker.is_running and not self._is_recording_active():
+                self._begin_quick_drag((drop_x, drop_y), branch_index, target)
+            else:
+                self.statusBar.showMessage("Finish the current task before selecting drag points")
+            return
+
         action_data = choose_advanced_action_by_choice(self, choice_name, int(drop_x), int(drop_y))
         if not action_data:
             return
+        self._add_advanced_toolbar_action(choice_name, action_data, drop_x, drop_y, branch_index, target)
 
+    def _begin_quick_drag(self, start, branch_index, target):
+        hwnd, _ = target
+        overlay = None
+        try:
+            overlay = ClickPositionOverlay(hwnd)
+            if not (overlay.window_x1_orig <= start[0] < overlay.window_x2_orig
+                    and overlay.window_y1_orig <= start[1] < overlay.window_y2_orig):
+                self.statusBar.showMessage("Drop the Drag Drop button inside the target window")
+                overlay.deleteLater()
+                return
+
+            self._ensure_if_branch_ids()
+            branch_id = self.script_groups[branch_index]["id"]
+
+            def record_drop(x, y):
+                self._close_quick_drag()
+                current_branch = next((i for i, group in enumerate(self.script_groups)
+                                       if group.get("id") == branch_id), None)
+                if current_branch is None or self._current_target_info()[0] != hwnd or not (
+                    hwnd is None or win32gui.IsWindow(hwnd)
+                ):
+                    self.statusBar.showMessage("Drag canceled: the target or branch changed")
+                    return
+                self._add_advanced_toolbar_action(
+                    "Drag Drop", {
+                        "action_mode": "mouse_drag",
+                        "mouse_button": "left",
+                        "drag_to_x": x,
+                        "drag_to_y": y,
+                        "drag_ms": DEFAULT_DRAG_MS,
+                    }, *start, current_branch, target,
+                )
+
+            overlay.drop_selected.connect(record_drop)
+            overlay.selection_cancelled.connect(self._cancel_quick_drag)
+            self._quick_drag_overlay = overlay
+            overlay.show()
+            overlay.begin_drag(screen_start=start)
+            overlay.activateWindow()
+            overlay.setFocus()
+        except Exception as exc:
+            if overlay is not None:
+                overlay.close()
+                overlay.deleteLater()
+            self._quick_drag_overlay = None
+            self.statusBar.showMessage(f"Cannot select a drag position: {exc}")
+            return
+        self._set_status_recording_style(True)
+        self.statusBar.showMessage("Drag point set. Left-click a drop point or press Esc to cancel.")
+
+    def _close_quick_drag(self):
+        overlay = self._quick_drag_overlay
+        self._quick_drag_overlay = None
+        if overlay is not None:
+            overlay.close()
+            overlay.deleteLater()
+            self._set_status_recording_style(False)
+
+    def _cancel_quick_drag(self):
+        self._close_quick_drag()
+        self.statusBar.showMessage("Drag Drop canceled")
+
+    def _add_advanced_toolbar_action(self, choice_name, action_data, drop_x, drop_y, branch_index, target):
         default_delay_ms = int(self.config.get("click_delay_ms", 100))
-        target_hwnd, target_title = self._current_target_info()
+        target_hwnd, target_title = target
 
         payload = {
             "x": int(drop_x),
@@ -2472,7 +2566,6 @@ class MainWindow(QMainWindow):
             on_complete=self.on_image_recording_complete,
             on_cancel=self.on_image_recording_cancelled,
             on_image_recorded=self.on_image_recorded,
-            key_bindings=self._get_recording_hotkeys(),
             parent=self
         )
         target_window = self.selected_target_window
@@ -2485,7 +2578,7 @@ class MainWindow(QMainWindow):
         self.image_recording_manager.start(
             target_window=target_window,
             require_click_position=require_click_position,
-            single_capture=image_click_type == ClickType.IMAGE_DIRECT,
+            single_capture=image_click_type in (ClickType.IMAGE_DIRECT, ClickType.IMAGE_RECOGNITION),
         )
         if image_click_type == ClickType.IMAGE:
             mode = "Image Based"
@@ -2536,9 +2629,6 @@ class MainWindow(QMainWindow):
         )
         self._add_action_to_selected_branch(action, self.pending_branch_index)
         self.update_table()
-        if not is_direct:
-            mode_label = "image recognition" if is_recognition else "image"
-            self.statusBar.showMessage(f"Recorded {total_count} {mode_label} action(s). Continue selecting, press ESC to finish.")
     
     def on_image_recording_complete(self, recorded_images):
         """Handle image recording complete"""
@@ -2611,38 +2701,23 @@ class MainWindow(QMainWindow):
         if item is not None:
             self.script_tree.setCurrentItem(item)
 
-        is_if_item = False
-        if item is not None:
-            payload = item.data(0, Qt.ItemDataRole.UserRole)
-            if isinstance(payload, tuple) and len(payload) >= 3 and payload[0] == "action":
-                try:
-                    gi = int(payload[1])
-                    ai = int(payload[2])
-                    if 0 <= gi < len(self.script_groups):
-                        actions = self.script_groups[gi].get("actions", [])
-                        if 0 <= ai < len(actions):
-                            action = actions[ai].get("action")
-                            is_if_item = isinstance(action, ClickAction) and action.type == ClickType.IF
-                except Exception:
-                    is_if_item = False
+        entry = self._script_tree_entry(item) if item is not None else None
+        action = entry.get("action") if entry else None
 
         menu = QMenu(self)
         add_branch_action = menu.addAction("Add Branch")
-        add_if_action = menu.addAction("Add IF")
-        quick_if_menu = menu.addMenu("Quick IF")
-        qif_num_gt = quick_if_menu.addAction("OCR Number > X  -> Stop")
-        qif_num_gte = quick_if_menu.addAction("OCR Number >= X -> Stop")
-        qif_num_lt = quick_if_menu.addAction("OCR Number < X  -> Stop")
-        qif_num_lte = quick_if_menu.addAction("OCR Number <= X -> Stop")
-        qif_num_eq = quick_if_menu.addAction("OCR Number == X -> Stop")
-        qif_text_contains = quick_if_menu.addAction("OCR Text contains X -> Stop")
-        edit_if_action = menu.addAction("Edit IF")
+        add_if_action = None
+        edit_if_action = None
+        if isinstance(action, ClickAction):
+            if action.type == ClickType.IMAGE_RECOGNITION:
+                add_if_action = menu.addAction("Add IF")
+            elif action.type == ClickType.IF:
+                edit_if_action = menu.addAction("Edit IF")
         rename_action = menu.addAction("Rename")
         delete_action = menu.addAction("Delete")
         menu.addSeparator()
         clear_all_action = menu.addAction("Clear All")
 
-        edit_if_action.setEnabled(is_if_item)
         rename_action.setEnabled(item is not None)
         delete_action.setEnabled(item is not None)
 
@@ -2650,28 +2725,10 @@ class MainWindow(QMainWindow):
         if chosen == add_branch_action:
             self.on_add_branch()
             return
-        if chosen == add_if_action:
+        if add_if_action is not None and chosen == add_if_action:
             self.on_add_if(item)
             return
-        if chosen == qif_num_gt:
-            self.on_add_quick_if(item, "number", "gt")
-            return
-        if chosen == qif_num_gte:
-            self.on_add_quick_if(item, "number", "gte")
-            return
-        if chosen == qif_num_lt:
-            self.on_add_quick_if(item, "number", "lt")
-            return
-        if chosen == qif_num_lte:
-            self.on_add_quick_if(item, "number", "lte")
-            return
-        if chosen == qif_num_eq:
-            self.on_add_quick_if(item, "number", "eq")
-            return
-        if chosen == qif_text_contains:
-            self.on_add_quick_if(item, "text", "contains")
-            return
-        if chosen == edit_if_action:
+        if edit_if_action is not None and chosen == edit_if_action:
             self.on_edit_if(item)
             return
         if chosen == rename_action:
@@ -2684,7 +2741,7 @@ class MainWindow(QMainWindow):
             self.on_clear_all()
 
     def _collect_image_recognition_sources(self) -> list[dict]:
-        """Collect IMAGE_RECOGNITION actions for Quick IF source."""
+        """Collect valid source rows for the IF editor."""
         options = []
         for gi, group in enumerate(self.script_groups):
             gname = str(group.get("name", f"Branch {gi+1}"))
@@ -2705,173 +2762,27 @@ class MainWindow(QMainWindow):
                 })
         return [x for x in options if x.get("id")]
 
-    def _resolve_quick_if_source(self, context_item: QTreeWidgetItem | None) -> dict | None:
-        """Resolve source IMAGE_RECOGNITION action from current context."""
-        if context_item is not None:
-            payload = context_item.data(0, Qt.ItemDataRole.UserRole)
-            if isinstance(payload, tuple) and len(payload) >= 3 and payload[0] == "action":
-                gi = int(payload[1])
-                ai = int(payload[2])
-                if 0 <= gi < len(self.script_groups):
-                    actions = self.script_groups[gi].get("actions", [])
-                    if 0 <= ai < len(actions):
-                        entry = actions[ai]
-                        action = entry.get("action")
-                        if isinstance(action, ClickAction) and action.type == ClickType.IMAGE_RECOGNITION:
-                            if not entry.get("id"):
-                                entry["id"] = uuid.uuid4().hex
-                            return {
-                                "id": str(entry.get("id")),
-                                "name": str(entry.get("name", f"Action {ai+1}")),
-                                "group_index": gi,
-                                "group_name": str(self.script_groups[gi].get("name", f"Branch {gi+1}")),
-                                "action_index": ai,
-                            }
-
-        options = self._collect_image_recognition_sources()
-        if not options:
-            return None
-        if len(options) == 1:
-            return options[0]
-        labels = [f"{o['name']} [{o['group_name']}]" for o in options]
-        selected, ok = QInputDialog.getItem(
-            self,
-            "Quick IF Source",
-            "Select IMAGE RECOGNITION source action:",
-            labels,
-            0,
-            False,
-        )
-        if not ok:
-            return None
-        try:
-            idx = labels.index(str(selected))
-            return options[idx]
-        except Exception:
-            return None
-
-    def on_add_quick_if(self, context_item: QTreeWidgetItem | None, value_type: str, operator: str):
-        """Add Quick IF preset (OCR compare -> STOP)."""
-        if self.auto_clicker.is_running:
-            self.statusBar.showMessage("Cannot add IF while running")
-            return
-
-        source = self._resolve_quick_if_source(context_item)
-        if not source:
-            QMessageBox.information(
-                self,
-                "Quick IF",
-                "No IMAGE RECOGNITION source found. Please add one first."
-            )
-            return
-
-        compare_value = ""
-        if str(value_type) == "number":
-            number, ok = QInputDialog.getDouble(
-                self,
-                "Quick IF",
-                "Enter X value:",
-                0.0,
-                -999999999.0,
-                999999999.0,
-                3,
-            )
-            if not ok:
-                return
-            compare_value = str(number)
-        else:
-            text, ok = QInputDialog.getText(self, "Quick IF", "Enter text X:")
-            if not ok:
-                return
-            compare_value = str(text or "").strip()
-            if not compare_value:
-                QMessageBox.warning(self, "Quick IF", "Compare text cannot be empty.")
-                return
-
-        action = ClickAction(
-            ClickType.IF,
-            if_mode="if",
-            if_condition_type="ocr_compare",
-            if_ocr_value_type=str(value_type),
-            if_ocr_operator=str(operator),
-            if_ocr_compare_value=str(compare_value),
-            source_action_id=str(source.get("id", "")),
-            source_action_name=str(source.get("name", "")),
-            then_action="stop",
-            target_branch_index=None,
-            target_action_id=None,
-            target_action_name=None,
-            priority_level=0,
-            if_cooldown_ms=500,
-            delay_ms=0,
-        )
-        new_entry = {
-            "id": uuid.uuid4().hex,
-            "parent_id": None,
-            "max_executions": None,
-            "name": self._make_unique_action_name(
-                f"QIF {sum(1 for g in self.script_groups for e in g.get('actions', []) if isinstance(e.get('action'), ClickAction) and e.get('action').type == ClickType.IF) + 1}"
-            ),
-            "enabled": True,
-            "action": action,
-        }
-        inserted = False
-        try:
-            gi = int(source.get("group_index"))
-            ai = int(source.get("action_index"))
-            if 0 <= gi < len(self.script_groups):
-                actions = self.script_groups[gi].setdefault("actions", [])
-                if 0 <= ai < len(actions):
-                    src_parent_id = actions[ai].get("parent_id")
-                    new_entry["parent_id"] = src_parent_id
-                    actions.insert(ai + 1, new_entry)
-                    inserted = True
-        except Exception:
-            inserted = False
-        if not inserted:
-            self._insert_action_entry_at_context(new_entry, context_item)
-        self.update_table()
-        self.statusBar.showMessage("Added Quick IF (OCR compare -> STOP) below source Image Recognition")
-
     def on_add_if(self, context_item: QTreeWidgetItem | None):
         """Add IF/IF NOT row at context position in branch/action list."""
         if self.auto_clicker.is_running:
             self.statusBar.showMessage("Cannot add IF while running")
             return
 
-        source_options = self._collect_image_action_sources()
-        if not source_options:
-            QMessageBox.information(
-                self,
-                "Add IF",
-                "No image-related source action found.\nPlease add IMAGE / IMAGE DIRECT / IMAGE RECOGNITION first."
-            )
+        entry = self._script_tree_entry(context_item) if context_item is not None else None
+        source_action = entry.get("action") if entry else None
+        if not isinstance(source_action, ClickAction) or source_action.type != ClickType.IMAGE_RECOGNITION:
+            self.statusBar.showMessage("Right-click an Image Recognition action to add an IF rule")
             return
-
+        source_options = [source for source in self._collect_image_recognition_sources()
+                          if source["id"] == entry["id"]]
         if_data = self._show_if_dialog(source_options)
         if not if_data:
             return
 
-        action = ClickAction(
-            ClickType.IF,
-            if_mode=str(if_data.get("if_mode", "if")),
-            if_condition_type=str(if_data.get("if_condition_type", "image_visible")),
-            if_ocr_value_type=str(if_data.get("if_ocr_value_type", "number")),
-            if_ocr_operator=str(if_data.get("if_ocr_operator", "eq")),
-            if_ocr_compare_value=str(if_data.get("if_ocr_compare_value", "")),
-            source_action_id=str(if_data.get("source_action_id", "")),
-            source_action_name=str(if_data.get("source_action_name", "")),
-            then_action=str(if_data.get("then_action", "run_branch")),
-            target_branch_index=if_data.get("target_branch_index"),
-            target_action_id=if_data.get("target_action_id"),
-            target_action_name=if_data.get("target_action_name"),
-            priority_level=int(if_data.get("priority_level", 0) or 0),
-            if_cooldown_ms=int(if_data.get("if_cooldown_ms", 500) or 0),
-            delay_ms=0,
-        )
+        action = ClickAction(ClickType.IF, **if_data, delay_ms=0)
         new_entry = {
             "id": uuid.uuid4().hex,
-            "parent_id": None,
+            "parent_id": entry["id"],
             "max_executions": None,
             "name": self._make_unique_action_name(
                 f"IF {sum(1 for g in self.script_groups for e in g.get('actions', []) if isinstance(e.get('action'), ClickAction) and e.get('action').type == ClickType.IF) + 1}"
@@ -2879,62 +2790,11 @@ class MainWindow(QMainWindow):
             "enabled": True,
             "action": action,
         }
-        self._insert_action_entry_at_context(new_entry, context_item)
+        _, group_index, action_index = context_item.data(0, Qt.ItemDataRole.UserRole)
+        actions = self.script_groups[group_index]["actions"]
+        actions.insert(action_index + 1, new_entry)
         self.update_table()
-        self.statusBar.showMessage("Added IF row")
-
-    def _insert_action_entry_at_context(self, new_entry: dict, context_item: QTreeWidgetItem | None):
-        """Insert action entry near right-clicked item (before action row, else append branch)."""
-        branch_index = self._get_selected_branch_index(require_selection=False)
-        insert_index = None
-        parent_id_for_new = None
-        if context_item is not None:
-            payload = context_item.data(0, Qt.ItemDataRole.UserRole)
-            if payload and payload[0] == "group":
-                branch_index = int(payload[1])
-            elif payload and payload[0] == "action":
-                branch_index = int(payload[1])
-                insert_index = int(payload[2])
-                if 0 <= branch_index < len(self.script_groups):
-                    actions = self.script_groups[branch_index].get("actions", [])
-                    if 0 <= insert_index < len(actions):
-                        parent_id_for_new = actions[insert_index].get("parent_id")
-
-        if branch_index is None or branch_index < 0 or branch_index >= len(self.script_groups):
-            self._ensure_default_group()
-            branch_index = 0
-        actions = self.script_groups[branch_index].setdefault("actions", [])
-        new_entry["parent_id"] = parent_id_for_new
-        if insert_index is None or insert_index < 0 or insert_index > len(actions):
-            actions.append(new_entry)
-        else:
-            actions.insert(insert_index, new_entry)
-
-    def _collect_image_action_sources(self) -> list[dict]:
-        """Collect image-driven actions for IF source picker."""
-        options = []
-        for gi, group in enumerate(self.script_groups):
-            gname = str(group.get("name", f"Branch {gi+1}"))
-            for ai, entry in enumerate(group.get("actions", [])):
-                if not entry.get("id"):
-                    entry["id"] = uuid.uuid4().hex
-                action = entry.get("action")
-                if not isinstance(action, ClickAction):
-                    continue
-                if action.type not in (ClickType.IMAGE, ClickType.IMAGE_DIRECT, ClickType.IMAGE_RECOGNITION):
-                    continue
-                action_id = str(entry.get("id") or "")
-                if not action_id:
-                    continue
-                options.append({
-                    "id": action_id,
-                    "name": str(entry.get("name", f"Action {ai+1}")),
-                    "group_index": gi,
-                    "group_name": gname,
-                    "action_index": ai,
-                    "action_type": action.type.value,
-                })
-        return options
+        self.statusBar.showMessage("Added IF rule for Image Recognition")
 
     def _show_if_dialog(self, source_options: list[dict], initial_data: dict | None = None) -> dict | None:
         """Open dialog to configure IF/IF NOT rule."""
@@ -2948,17 +2808,20 @@ class MainWindow(QMainWindow):
         mode_combo = QComboBox()
         mode_combo.addItem("IF")
         mode_combo.addItem("IF NOT")
-        form.addRow("Mode:", mode_combo)
+        if initial_data.get("if_mode") == "if_not":
+            form.addRow("Mode:", mode_combo)
+        else:
+            mode_combo.hide()
 
         source_combo = QComboBox()
         for opt in source_options:
-            type_label = str(opt.get("action_type", "")).replace("_", " ").upper()
-            source_combo.addItem(f"{opt['name']} [{opt['group_name']}] ({type_label})", opt)
-        form.addRow("Source Action:", source_combo)
+            source_combo.addItem(f"{opt['name']} [{opt['group_name']}]", opt)
+        source_combo.setEnabled(len(source_options) > 1)
+        form.addRow("Image Recognition:", source_combo)
 
         condition_combo = QComboBox()
-        condition_combo.addItem("Image Visible / Not Visible", "image_visible")
-        condition_combo.addItem("OCR Value Compare", "ocr_compare")
+        condition_combo.addItem("Image is detected", "image_visible")
+        condition_combo.addItem("OCR value matches a comparison", "ocr_compare")
         form.addRow("Condition:", condition_combo)
 
         ocr_type_combo = QComboBox()
@@ -2976,12 +2839,14 @@ class MainWindow(QMainWindow):
         then_combo = QComboBox()
         then_combo.addItem("Run Branch", "run_branch")
         then_combo.addItem("Run Action", "run_action")
-        then_combo.addItem("Stop", "stop")
+        if initial_data.get("then_action") == "stop":
+            then_combo.addItem("Stop", "stop")
         form.addRow("Then:", then_combo)
 
+        self._ensure_if_branch_ids()
         target_combo = QComboBox()
         for gi, group in enumerate(self.script_groups):
-            target_combo.addItem(str(group.get("name", f"Branch {gi+1}")), gi)
+            target_combo.addItem(str(group.get("name", f"Branch {gi+1}")), group["id"])
         form.addRow("Target Branch:", target_combo)
 
         target_action_combo = QComboBox()
@@ -2990,7 +2855,8 @@ class MainWindow(QMainWindow):
             gname = str(group.get("name", f"Branch {gi+1}"))
             for ai, entry in enumerate(group.get("actions", [])):
                 aid = str(entry.get("id") or "")
-                if not aid:
+                target_action = entry.get("action")
+                if not aid or not isinstance(target_action, ClickAction) or target_action.type == ClickType.IF:
                     continue
                 name = str(entry.get("name", f"Action {ai+1}"))
                 all_actions.append({
@@ -3046,14 +2912,13 @@ class MainWindow(QMainWindow):
 
         def _sync_condition_state():
             is_ocr = str(condition_combo.currentData()) == "ocr_compare"
-            ocr_type_combo.setEnabled(is_ocr)
-            ocr_op_combo.setEnabled(is_ocr)
-            ocr_value_edit.setEnabled(is_ocr)
+            for field in (ocr_type_combo, ocr_op_combo, ocr_value_edit):
+                form.setRowVisible(field, is_ocr)
 
         def _sync_then_state():
             then_mode = str(then_combo.currentData())
-            target_combo.setEnabled(then_mode == "run_branch")
-            target_action_combo.setEnabled(then_mode == "run_action")
+            form.setRowVisible(target_combo, then_mode == "run_branch")
+            form.setRowVisible(target_action_combo, then_mode == "run_action")
 
         ocr_type_combo.currentIndexChanged.connect(_sync_ocr_ops)
         condition_combo.currentIndexChanged.connect(_sync_condition_state)
@@ -3067,8 +2932,9 @@ class MainWindow(QMainWindow):
         _set_combo_by_data(ocr_op_combo, str(initial_data.get("if_ocr_operator", "eq")))
         ocr_value_edit.setText(str(initial_data.get("if_ocr_compare_value", "")))
         _set_combo_by_data(then_combo, str(initial_data.get("then_action", "run_branch")))
-        _set_combo_by_data(target_combo, initial_data.get("target_branch_index"))
-        _set_combo_by_data(target_action_combo, str(initial_data.get("target_action_id", "")), dict_key="id")
+        _set_combo_by_data(target_combo, initial_data.get("target_branch_id"), fallback_index=-1)
+        _set_combo_by_data(target_action_combo, str(initial_data.get("target_action_id", "")),
+                           fallback_index=-1, dict_key="id")
         try:
             priority_spin.setValue(max(0, int(initial_data.get("priority_level", 0) or 0)))
         except Exception:
@@ -3081,6 +2947,9 @@ class MainWindow(QMainWindow):
         _sync_then_state()
 
         layout.addLayout(form)
+        hint = QLabel("Runs once when the condition is met. Target rows can be unchecked.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -3093,22 +2962,16 @@ class MainWindow(QMainWindow):
             return None
 
         condition_type = str(condition_combo.currentData() or "image_visible")
-        source_action_type = str(source_opt.get("action_type", ""))
-        if condition_type == "ocr_compare" and source_action_type != ClickType.IMAGE_RECOGNITION.value:
-            QMessageBox.warning(
-                self,
-                "Invalid IF Source",
-                "OCR Value Compare requires source action type IMAGE RECOGNITION."
-            )
-            return None
-
         ocr_value = str(ocr_value_edit.text() or "").strip()
         if condition_type == "ocr_compare" and not ocr_value:
             QMessageBox.warning(self, "Invalid IF", "Please enter OCR compare value.")
             return None
 
         then_action = str(then_combo.currentData() or "run_branch")
-        target_branch_index = int(target_combo.currentData()) if then_action == "run_branch" else None
+        target_branch_id = target_combo.currentData() if then_action == "run_branch" else None
+        if then_action == "run_branch" and target_branch_id is None:
+            QMessageBox.warning(self, "Invalid IF", "Please select a target branch.")
+            return None
         target_action_opt = target_action_combo.currentData() if then_action == "run_action" else None
         target_action_id = None
         target_action_name = None
@@ -3131,7 +2994,8 @@ class MainWindow(QMainWindow):
             "source_action_id": str(source_opt.get("id", "")),
             "source_action_name": str(source_opt.get("name", "")),
             "then_action": then_action,
-            "target_branch_index": target_branch_index,
+            "target_branch_id": target_branch_id,
+            "target_branch_index": self._if_target_branch_index({"target_branch_id": target_branch_id}),
             "target_action_id": target_action_id,
             "target_action_name": target_action_name,
             "priority_level": int(priority_spin.value()),
@@ -3168,35 +3032,16 @@ class MainWindow(QMainWindow):
             self.statusBar.showMessage("Selected row is not an IF")
             return
 
-        source_options = self._collect_image_action_sources()
+        source_options = self._collect_image_recognition_sources()
         if not source_options:
-            QMessageBox.information(
-                self,
-                "Edit IF",
-                "No image-related source action found.\nPlease add IMAGE / IMAGE DIRECT / IMAGE RECOGNITION first."
-            )
+            self.statusBar.showMessage("Add an Image Recognition action before editing this IF")
             return
-
+        self._ensure_if_branch_ids()
         if_data = self._show_if_dialog(source_options, dict(action.data))
         if not if_data:
             return
 
-        action.data.update({
-            "if_mode": str(if_data.get("if_mode", "if")),
-            "if_condition_type": str(if_data.get("if_condition_type", "image_visible")),
-            "if_ocr_value_type": str(if_data.get("if_ocr_value_type", "number")),
-            "if_ocr_operator": str(if_data.get("if_ocr_operator", "eq")),
-            "if_ocr_compare_value": str(if_data.get("if_ocr_compare_value", "")),
-            "source_action_id": str(if_data.get("source_action_id", "")),
-            "source_action_name": str(if_data.get("source_action_name", "")),
-            "then_action": str(if_data.get("then_action", "run_branch")),
-            "target_branch_index": if_data.get("target_branch_index"),
-            "target_action_id": if_data.get("target_action_id"),
-            "target_action_name": if_data.get("target_action_name"),
-            "priority_level": int(if_data.get("priority_level", 0) or 0),
-            "if_cooldown_ms": int(if_data.get("if_cooldown_ms", 500) or 0),
-            "delay_ms": 0,
-        })
+        action.data.update(if_data, delay_ms=0)
         self.update_table()
         self.statusBar.showMessage("IF updated")
     
@@ -3384,7 +3229,6 @@ class MainWindow(QMainWindow):
                 enabled = enabled and item.checkState(0) != Qt.CheckState.Unchecked
                 item = item.parent()
             script.actions[index].data["__normal_enabled"] = bool(enabled)
-            script.actions[index].data["__invokable_enabled"] = bool(enabled)
 
     def on_script_tree_item_double_clicked(self, item: QTreeWidgetItem, column: int):
         """Edit names, preview images, or open IF settings."""
@@ -3502,6 +3346,8 @@ class MainWindow(QMainWindow):
             return
 
         tgt_entry = tgt_actions[tgt_ai]
+        if tgt_entry["action"].type == ClickType.IF:
+            return
         tgt_id = str(tgt_entry.get("id") or uuid.uuid4().hex)
         tgt_entry["id"] = tgt_id
 
@@ -3524,6 +3370,8 @@ class MainWindow(QMainWindow):
             if sai < 0 or sai >= len(actions):
                 continue
             src_entry = actions[sai]
+            if src_entry["action"].type == ClickType.IF:
+                continue
             src_id = str(src_entry.get("id") or uuid.uuid4().hex)
             src_entry["id"] = src_id
             if src_id == tgt_id:
@@ -3651,6 +3499,7 @@ class MainWindow(QMainWindow):
             walk_actions(group_item, None)
 
             new_groups.append({
+                "id": old_group.get("id") or uuid.uuid4().hex,
                 "name": group_name,
                 "enabled": bool(group_enabled),
                 "_tree_expanded": old_group.get("_tree_expanded", True),
@@ -4009,6 +3858,7 @@ class MainWindow(QMainWindow):
             button.setToolTip(f"{base}\n{hint}")
         if self.btn_float:
             float_text = self._to_hotkey_display(self.hotkey_bindings.get("float", "f9"))
+            self.btn_float.setText(f"Float ({float_text})")
             self.btn_float.setToolTip(
                 f"Collapse to floating Start/Stop panel. Hotkey: {float_text}"
             )
@@ -4461,10 +4311,7 @@ class MainWindow(QMainWindow):
             self._update_record_hotkey_ui()
         if logical_key == "float":
             self.keyboard_listener.set_binding("f9", key_token)
-            if self.btn_float:
-                self.btn_float.setToolTip(
-                    f"Collapse to floating Start/Stop panel. Hotkey: {self._to_hotkey_display(key_token)}"
-                )
+            self._update_record_hotkey_ui()
         self.statusBar.showMessage(f"Hotkey {logical_key} set to {self._to_hotkey_display(key_token)}")
     
     def on_status_changed(self, message: str):
@@ -4554,8 +4401,85 @@ class MainWindow(QMainWindow):
                 return candidate
             index += 1
     
+    def _attach_if_rules_to_sources(self):
+        """Keep each IF in the same branch as, and directly below, its OCR source."""
+        sources = {}
+        rules = []
+        for gi, group in enumerate(self.script_groups):
+            for ai, entry in enumerate(group.get("actions", [])):
+                action = entry.get("action")
+                if not isinstance(action, ClickAction):
+                    continue
+                if action.type == ClickType.IMAGE_RECOGNITION:
+                    if not entry.get("id"):
+                        entry["id"] = uuid.uuid4().hex
+                    sources[entry["id"]] = (gi, entry)
+                elif action.type == ClickType.IF:
+                    rules.append((gi, ai, entry))
+
+        moves = {}
+        for gi, ai, entry in rules:
+            source_id = str(entry["action"].data.get("source_action_id") or "")
+            source = sources.get(source_id)
+            entry["parent_id"] = source_id if source else None
+            if source is None:
+                continue  # Keep invalid legacy rules visible so they can be edited.
+            source_branch, source_entry = source
+            source_entry.setdefault("_tree_expanded", True)
+            if source_branch != gi:
+                moves[(gi, ai)] = source_branch
+
+        if not moves:
+            return
+        ordered = [[] for _ in self.script_groups]
+        moved_rules = []
+        for gi, group in enumerate(self.script_groups):
+            for ai, entry in enumerate(group.get("actions", [])):
+                key = (gi, ai)
+                if key in moves:
+                    moved_rules.append((moves[key], key, entry))
+                else:
+                    ordered[gi].append((key, entry))
+        for destination, key, entry in moved_rules:
+            ordered[destination].append((key, entry))
+        remapped_counts = {}
+        for gi, rows in enumerate(ordered):
+            self.script_groups[gi]["actions"] = [entry for _, entry in rows]
+            for ai, (old_key, _) in enumerate(rows):
+                if old_key in self.action_counts:
+                    remapped_counts[(gi, ai)] = self.action_counts[old_key]
+        self.action_counts = remapped_counts
+
+    def _ensure_if_branch_ids(self):
+        """Assign stable branch IDs and migrate legacy index-based IF targets."""
+        for group in self.script_groups:
+            if not group.get("id"):
+                group["id"] = uuid.uuid4().hex
+        for group in self.script_groups:
+            for entry in group.get("actions", []):
+                action = entry.get("action")
+                if not isinstance(action, ClickAction) or action.type != ClickType.IF:
+                    continue
+                if "target_branch_id" in action.data:
+                    continue
+                try:
+                    index = int(action.data["target_branch_index"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                action.data["target_branch_id"] = (
+                    self.script_groups[index]["id"] if 0 <= index < len(self.script_groups) else None
+                )
+
+    def _if_target_branch_index(self, rule_data):
+        target_id = rule_data.get("target_branch_id")
+        if target_id:
+            return next((idx for idx, group in enumerate(self.script_groups)
+                         if group.get("id") == target_id), None)
+        return None
+
     def _build_runtime_script_and_key_map(self):
         """Build executable flat script from current tree hierarchy/check states."""
+        self._ensure_if_branch_ids()
         script = ClickScript()
         key_map: list[tuple[int, int]] = []
         action_id_to_runtime_index: dict[str, int] = {}
@@ -4570,7 +4494,6 @@ class MainWindow(QMainWindow):
             item: QTreeWidgetItem,
             parent_runtime_index: int | None,
             normal_ancestors_enabled: bool,
-            invokable_ancestors_enabled: bool
         ):
             payload = item.data(0, Qt.ItemDataRole.UserRole)
             if not (isinstance(payload, tuple) and len(payload) >= 3 and payload[0] == "action"):
@@ -4598,7 +4521,6 @@ class MainWindow(QMainWindow):
                 runtime_action.data["last_recognition_status"] = ""
                 runtime_action.data["last_recognized_at"] = 0.0
             runtime_action.data["__normal_enabled"] = bool(normal_ancestors_enabled and enabled_here)
-            runtime_action.data["__invokable_enabled"] = bool(invokable_ancestors_enabled and enabled_here)
             if parent_runtime_index is not None:
                 runtime_action.data["__parent_runtime_index"] = int(parent_runtime_index)
             runtime_action.data["__branch_index"] = int(group_index)
@@ -4621,7 +4543,6 @@ class MainWindow(QMainWindow):
                     item.child(i),
                     runtime_index,
                     bool(normal_ancestors_enabled and enabled_here),
-                    bool(invokable_ancestors_enabled and enabled_here),
                 )
 
         for gi in range(self.script_tree.topLevelItemCount()):
@@ -4632,9 +4553,9 @@ class MainWindow(QMainWindow):
 
             # Traverse visible order in tree for deterministic runtime sequence.
             for i in range(group_item.childCount()):
-                add_tree_action_node(group_item.child(i), None, bool(group_enabled), bool(group_enabled))
+                add_tree_action_node(group_item.child(i), None, bool(group_enabled))
 
-        # Resolve IF runtime references (source image path and branch runtime indices).
+        # Resolve rule targets from stable IDs after flattening the tree.
         runtime_actions = script.get_actions()
         branch_runtime_indices: dict[int, list[int]] = {}
         for r_idx, act in enumerate(runtime_actions):
@@ -4647,61 +4568,35 @@ class MainWindow(QMainWindow):
             if bidx is not None:
                 branch_runtime_indices.setdefault(int(bidx), []).append(int(r_idx))
 
-        id_to_image_path: dict[str, str] = {}
-        for group in self.script_groups:
-            for entry in group.get("actions", []):
-                action = entry.get("action")
-                if not isinstance(action, ClickAction):
-                    continue
-                if action.type not in (ClickType.IMAGE, ClickType.IMAGE_DIRECT, ClickType.IMAGE_RECOGNITION):
-                    continue
-                aid = str(entry.get("id") or "")
-                if not aid:
-                    continue
-                path = str(action.data.get("image_path", "") or "")
-                if path:
-                    id_to_image_path[aid] = path
-
-        for r_idx, act in enumerate(runtime_actions):
-            if act.type != ClickType.IF:
+        for rule in runtime_actions:
+            if rule.type != ClickType.IF:
                 continue
-            source_id = str(act.data.get("source_action_id", "") or "")
-            if_path = id_to_image_path.get(source_id, "")
-            act.data["__if_image_path"] = if_path
-            source_runtime_index = action_id_to_runtime_index.get(source_id)
-            if source_runtime_index is not None:
-                act.data["__if_source_runtime_index"] = int(source_runtime_index)
-            target_bi = act.data.get("target_branch_index")
-            try:
-                target_bi_int = int(target_bi) if target_bi is not None else None
-            except Exception:
-                target_bi_int = None
-            if target_bi_int is not None:
-                target_group_enabled = bool(self.script_groups[target_bi_int].get("enabled", True)) if 0 <= target_bi_int < len(self.script_groups) else True
-                act.data["__run_branch_group_enabled"] = target_group_enabled
-                indices = [
-                    int(x)
-                    for x in branch_runtime_indices.get(target_bi_int, [])
-                    if int(x) != int(r_idx)
-                    and (
-                        (not target_group_enabled)
-                        or bool(runtime_actions[int(x)].data.get("__invokable_enabled", True))
-                    )
-                ]
-                act.data["__run_branch_runtime_indices"] = indices
-            target_action_id = str(act.data.get("target_action_id", "") or "")
-            if target_action_id:
-                run_action_runtime_idx = action_id_to_runtime_index.get(target_action_id)
-                if run_action_runtime_idx is not None and int(run_action_runtime_idx) != int(r_idx):
-                    act.data["__run_action_runtime_index"] = int(run_action_runtime_idx)
+            source_id = str(rule.data.get("source_action_id") or "")
+            source_idx = action_id_to_runtime_index.get(source_id)
+            rule.data["__if_source_runtime_index"] = (
+                source_idx if source_idx is not None
+                and runtime_actions[source_idx].type == ClickType.IMAGE_RECOGNITION else None
+            )
+            target_branch = self._if_target_branch_index(rule.data)
+            rule.data["__run_branch_runtime_indices"] = [
+                idx for idx in branch_runtime_indices.get(target_branch, [])
+                if runtime_actions[idx].type != ClickType.IF
+            ]
+            target_action_id = str(rule.data.get("target_action_id") or "")
+            target_idx = action_id_to_runtime_index.get(target_action_id)
+            rule.data["__run_action_runtime_index"] = (
+                target_idx if target_idx is not None and runtime_actions[target_idx].type != ClickType.IF else None
+            )
 
         return script, key_map
     
     def _serialize_grouped_script(self) -> dict:
         """Serialize grouped script structure to JSON payload."""
+        self._ensure_if_branch_ids()
         groups = []
         for group in self.script_groups:
             group_payload = {
+                "id": group["id"],
                 "name": str(group.get("name", "Branch")),
                 "enabled": bool(group.get("enabled", True)),
                 "actions": []
@@ -4710,13 +4605,17 @@ class MainWindow(QMainWindow):
                 action = entry.get("action")
                 if not isinstance(action, ClickAction):
                     continue
+                action_payload = action.to_dict()
+                if action.type == ClickType.IF:
+                    action_payload["data"] = dict(action_payload["data"],
+                        target_branch_index=self._if_target_branch_index(action.data))
                 group_payload["actions"].append({
                     "id": str(entry.get("id", uuid.uuid4().hex)),
                     "parent_id": entry.get("parent_id"),
                     "max_executions": entry.get("max_executions"),
                     "name": str(entry.get("name", "Action")),
                     "enabled": bool(entry.get("enabled", True)),
-                    "action": action.to_dict()
+                    "action": action_payload
                 })
             groups.append(group_payload)
         payload = {"version": "2.1", "groups": groups}
@@ -4750,7 +4649,8 @@ class MainWindow(QMainWindow):
                         "enabled": bool(entry.get("enabled", True)),
                         "action": action
                     })
-                loaded_groups.append({"name": name, "enabled": enabled, "actions": actions})
+                loaded_groups.append({"id": str(group_data.get("id") or uuid.uuid4().hex),
+                                      "name": name, "enabled": enabled, "actions": actions})
         else:
             # Legacy flat format.
             legacy = ClickScript.from_dict(data if isinstance(data, dict) else {})
@@ -4769,6 +4669,8 @@ class MainWindow(QMainWindow):
         
         self.script_groups = loaded_groups
         self._ensure_default_group()
+        self._ensure_if_branch_ids()
+        self._attach_if_rules_to_sources()
         self._load_target_window_payload(data if isinstance(data, dict) else {})
     
     def _build_action_details(self, action: ClickAction) -> str:
@@ -4804,14 +4706,14 @@ class MainWindow(QMainWindow):
                 action_name = str(action.data.get("target_action_name", "") or "")
                 then_txt = f"RUN ACTION {action_name or action.data.get('target_action_id', '-')}"
             else:
-                tgt_idx = action.data.get("target_branch_index")
+                tgt_idx = self._if_target_branch_index(action.data)
                 tgt_name = ""
                 try:
                     if tgt_idx is not None and 0 <= int(tgt_idx) < len(self.script_groups):
                         tgt_name = str(self.script_groups[int(tgt_idx)].get("name", f"Branch {int(tgt_idx)+1}"))
                 except Exception:
                     tgt_name = ""
-                then_txt = f"RUN BRANCH {tgt_name or str(tgt_idx)}"
+                then_txt = f"RUN BRANCH {tgt_name or '[missing]'}"
             cooldown_ms = int(action.data.get("if_cooldown_ms", 500) or 0)
             return f"{mode_txt} [{cond_txt}] -> {then_txt} | Cooldown: {cooldown_ms}ms"
 
@@ -4973,6 +4875,8 @@ class MainWindow(QMainWindow):
     
     def _is_recording_active(self) -> bool:
         """Check whether any recording mode is active."""
+        if self._quick_drag_overlay is not None:
+            return True
         if self.position_recorder and self.position_recorder.is_recording:
             return True
         if self.image_recording_manager and self.image_recording_manager.is_recording:
@@ -4983,6 +4887,7 @@ class MainWindow(QMainWindow):
     
     def _finish_recording_for_quick_start(self):
         """Finalize current recording before quick-start with END."""
+        self._close_quick_drag()
         # Position recording: stop and persist recorded points.
         if self.position_recorder and self.position_recorder.is_recording:
             positions = list(self.position_recorder.positions)
@@ -5429,20 +5334,24 @@ class MainWindow(QMainWindow):
         return button.upper()
     
     def closeEvent(self, event):
-        """Handle window close"""
-        if self._float_window is not None:
-            self._float_window.close()
-        if self.tray_icon and self.tray_icon.isVisible() and (not self._is_exiting):
+        """Close the app unless the user opted into keeping it in the tray."""
+        if self._is_exiting:
+            event.accept()
+            return
+        if self.config.get("close_to_tray", False) and self.tray_icon and self.tray_icon.isVisible():
+            if self._float_window is not None:
+                self._float_window.close()
             self._hide_to_tray()
             event.ignore()
             return
+        self._is_exiting = True
         self._shutdown_app()
         event.accept()
+        QApplication.instance().quit()
 
     def _shutdown_app(self, force_exit: bool = False):
         """Stop background threads and cleanup resources."""
-        if self._screen_recording_active:
-            self._stop_screen_recording()
+        self._finish_recording_for_quick_start()
         self._screen_record_elapsed_timer.stop()
         try:
             self.keyboard_listener.stop()
