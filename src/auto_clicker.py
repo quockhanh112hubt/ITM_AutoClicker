@@ -13,6 +13,7 @@ from src.click_script import ClickScript, ClickAction, ClickType
 from src.image_matcher import ImageMatcher
 from src.logger import AppLogger
 from src.unity_bridge import UnityBridge, UnityBridgeError, UnityBridgeCancelled
+from src.excel_range_drag import EXCEL_WINDOW_CLASSES, select_excel_range
 from src.constants import (
     DEFAULT_CLICK_DELAY_MS, DEFAULT_PRIORITY_COOLDOWN_MS, DEFAULT_DRAG_MODE,
     DEFAULT_HOLD_MS, DEFAULT_DRAG_MS, UNIFORM_COLOR_THRESHOLD,
@@ -60,7 +61,7 @@ class AutoClicker:
         Args:
             delay_ms: Delay between clicks in milliseconds (must be >= 0)
             priority_cooldown_ms: Cooldown for priority image actions in milliseconds (must be >= 0)
-            drag_mode: Drag execution mode (hybrid/background/real)
+            drag_mode: Drag execution mode (background/excel_range/real)
             use_real_mouse: Whether to use real mouse input
             image_confidence: Confidence threshold for image matching (0-1)
             
@@ -88,7 +89,8 @@ class AutoClicker:
         
         self.delay_ms = delay_ms
         self.priority_cooldown_ms = priority_cooldown_ms
-        self.drag_mode = str(drag_mode or DEFAULT_DRAG_MODE).lower()
+        mode = str(drag_mode).strip().lower()
+        self.drag_mode = mode if mode in ("excel_range", "real") else DEFAULT_DRAG_MODE
         self.use_real_mouse = bool(use_real_mouse)
         self.background_mouse_compatibility = bool(background_mouse_compatibility)
         self.unity_virtual_mouse = bool(unity_virtual_mouse)
@@ -168,7 +170,7 @@ class AutoClicker:
         Set drag execution mode
         
         Args:
-            drag_mode: Mode string - 'hybrid', 'background', or 'real'
+            drag_mode: 'background', 'excel_range', or 'real'; legacy 'hybrid' maps to background
             
         Raises:
             ValueError: If drag_mode is not one of the valid options
@@ -176,9 +178,9 @@ class AutoClicker:
         if not isinstance(drag_mode, str):
             raise ValueError(f"drag_mode must be a string, got {type(drag_mode).__name__}")
         mode = str(drag_mode).strip().lower()
-        if mode not in ("hybrid", "background", "real"):
-            raise ValueError(f"drag_mode must be 'hybrid', 'background', or 'real', got '{drag_mode}'")
-        self.drag_mode = mode
+        if mode not in ("hybrid", "background", "excel_range", "real"):
+            raise ValueError(f"Unsupported drag mode: {drag_mode!r}")
+        self.drag_mode = DEFAULT_DRAG_MODE if mode == "hybrid" else mode
 
     def set_use_real_mouse(self, enabled: bool) -> None:
         """Set whether all mouse actions should use real mouse input."""
@@ -848,6 +850,9 @@ class AutoClicker:
         if action_mode in ("key_press", "hotkey", "key_hold", "key_hold_true"):
             return self._execute_key_action(action, int(target_hwnd) if target_hwnd else None)
 
+        if action_mode == "mouse_drag" and not target_hwnd and not self._can_drag_without_target():
+            return False
+
         if target_hwnd:
             ok, error = self._validate_target_window(int(target_hwnd))
             if not ok:
@@ -944,6 +949,9 @@ class AutoClicker:
                 if action_mode in ("key_press", "hotkey", "key_hold", "key_hold_true"):
                     return self._execute_key_action(action, target_hwnd)
 
+                if action_mode == "mouse_drag" and target_hwnd is None and not self._can_drag_without_target():
+                    return False
+
                 if target_hwnd is not None:
                     if click_client_x is not None and click_client_y is not None:
                         cx = int(click_client_x)
@@ -972,7 +980,7 @@ class AutoClicker:
                             ):
                                 return False
                             self._notify_status(
-                                f"Image found in target: {os.path.basename(image_path)} -> real drag at ({cx}, {cy})"
+                                f"Image found in target: {os.path.basename(image_path)} -> drag sent at ({cx}, {cy})"
                             )
                             return True
                         self._post_click_client(
@@ -1012,7 +1020,7 @@ class AutoClicker:
                             ):
                                 return False
                             self._notify_status(
-                                f"Image found in target: {os.path.basename(image_path)} -> real drag at ({int(cx)}, {int(cy)})"
+                                f"Image found in target: {os.path.basename(image_path)} -> drag sent at ({int(cx)}, {int(cy)})"
                             )
                             return True
                         self._post_click_client(
@@ -1053,7 +1061,7 @@ class AutoClicker:
                             ):
                                 return False
                             self._notify_status(
-                                f"Image found in target: {os.path.basename(image_path)} -> real drag at matched position"
+                                f"Image found in target: {os.path.basename(image_path)} -> drag sent at matched position"
                             )
                             return True
                         self._post_click_client(
@@ -1160,7 +1168,7 @@ class AutoClicker:
                 ):
                     return False
                 self._notify_status(
-                    f"Image direct real drag: {os.path.basename(image_path)} -> target client ({int(cx)}, {int(cy)})"
+                    f"Image direct drag sent: {os.path.basename(image_path)} -> target client ({int(cx)}, {int(cy)})"
                 )
                 return True
             self._post_click_client(
@@ -1175,6 +1183,8 @@ class AutoClicker:
             )
             return True
         else:
+            if action_mode == "mouse_drag" and not self._can_drag_without_target():
+                return False
             self._perform_foreground_mouse_action(
                 mx, my, mouse_button, action_mode, hold_ms,
                 scroll_clicks=scroll_clicks,
@@ -1628,6 +1638,12 @@ class AutoClicker:
                     pass
         return True
 
+    def _can_drag_without_target(self) -> bool:
+        if self.use_real_mouse or (self.drag_mode == "real" and not self.unity_virtual_mouse):
+            return True
+        self._notify_status("Select a target window for background drag")
+        return False
+
     def _execute_drag_for_target(
         self,
         action: ClickAction,
@@ -1636,12 +1652,7 @@ class AutoClicker:
         start_client_y: int,
         fallback_start_screen=None
     ) -> bool:
-        """
-        Hybrid drag strategy:
-        - background: try non-mouse drag only
-        - real: always real drag (occupies mouse)
-        - hybrid: try background first, fallback to real if background path errors
-        """
+        """Dispatch drag using the selected input mode."""
         if self.unity_virtual_mouse:
             ex, ey = action.data.get("drag_client_x"), action.data.get("drag_client_y")
             if ex is None or ey is None:
@@ -1653,79 +1664,38 @@ class AutoClicker:
                 str(action.data.get("mouse_button", "left")).lower(), "mouse_drag",
                 drag_to=(int(ex), int(ey)), drag_ms=int(action.data.get("drag_ms", 500) or 500))
             return True
-        mode = str(action.data.get("drag_mode", self.drag_mode or "hybrid")).lower()
-        if mode not in ("hybrid", "background", "real"):
-            mode = "hybrid"
-        if self.use_real_mouse:
-            mode = "real"
+        if self.use_real_mouse or self.drag_mode == "real":
+            return self._execute_real_drag_for_target(
+                action, target_hwnd, start_client_x, start_client_y, fallback_start_screen
+            )
 
-        if mode in ("background", "hybrid"):
-            try:
-                drag_client_x = action.data.get("drag_client_x")
-                drag_client_y = action.data.get("drag_client_y")
-                drag_to_x = action.data.get("drag_to_x")
-                drag_to_y = action.data.get("drag_to_y")
-                drag_ms = int(action.data.get("drag_ms", 500) or 500)
-                mouse_button = str(action.data.get("mouse_button", "left")).lower()
-
-                if drag_client_x is None or drag_client_y is None:
-                    if drag_to_x is None or drag_to_y is None:
-                        raise ValueError("drag destination is missing")
-                    drag_client_x, drag_client_y = win32gui.ScreenToClient(
-                        int(target_hwnd), (int(drag_to_x), int(drag_to_y))
-                    )
-                self._post_drag_on_target_client(
-                    int(target_hwnd),
-                    int(start_client_x),
-                    int(start_client_y),
-                    int(drag_client_x),
-                    int(drag_client_y),
-                    mouse_button=mouse_button,
-                    drag_ms=int(drag_ms),
+        try:
+            end_x, end_y = action.data.get("drag_client_x"), action.data.get("drag_client_y")
+            if end_x is None or end_y is None:
+                screen_x, screen_y = action.data.get("drag_to_x"), action.data.get("drag_to_y")
+                if screen_x is None or screen_y is None:
+                    raise ValueError("Drag destination is missing")
+                end_x, end_y = win32gui.ScreenToClient(target_hwnd, (int(screen_x), int(screen_y)))
+            mouse_button = str(action.data.get("mouse_button", "left")).lower()
+            if self.drag_mode == "excel_range" and win32gui.GetClassName(target_hwnd) in EXCEL_WINDOW_CLASSES:
+                if mouse_button != "left":
+                    raise ValueError("Excel range selection requires a left-button drag")
+                return select_excel_range(
+                    target_hwnd, (start_client_x, start_client_y), (int(end_x), int(end_y)),
+                    cancelled=lambda: not self.is_running or self.is_paused,
                 )
-                self._notify_status("Background drag messages sent")
-                return True
-            except _BackgroundInputInterrupted:
-                return False
-            except Exception as e:
-                if mode == "background" or self.background_mouse_compatibility:
-                    self._notify_status(f"Background drag failed: {e}")
-                    return False
-                self._notify_status(f"Background drag failed, fallback real drag: {e}")
-
-        return self._execute_real_drag_for_target(
-            action,
-            int(target_hwnd),
-            int(start_client_x),
-            int(start_client_y),
-            fallback_start_screen=fallback_start_screen
-        )
-
-    def _post_drag_move_messages(
-        self,
-        hwnd: int,
-        from_x: int,
-        from_y: int,
-        target_x: int,
-        target_y: int,
-        right_button=False,
-        middle_button=False,
-        drag_ms: int = 500
-    ):
-        """Post a short sequence of move messages with button pressed for drag behavior."""
-        steps = max(2, min(12, int(max(0, drag_ms) / 80) + 2))
-        for i in range(1, steps + 1):
-            ratio = i / float(steps)
-            mx = int(from_x + (target_x - from_x) * ratio)
-            my = int(from_y + (target_y - from_y) * ratio)
-            lparam_move = win32api.MAKELONG(mx, my)
-            mk = win32con.MK_LBUTTON
-            if right_button:
-                mk = win32con.MK_RBUTTON
-            elif middle_button:
-                mk = win32con.MK_MBUTTON
-            win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, mk, lparam_move)
-            time.sleep(max(0, int(drag_ms)) / 1000.0 / steps)
+            self._post_drag_on_target_client(
+                target_hwnd, start_client_x, start_client_y, int(end_x), int(end_y),
+                mouse_button=mouse_button,
+                drag_ms=int(action.data.get("drag_ms", DEFAULT_DRAG_MS) or DEFAULT_DRAG_MS),
+            )
+            return True
+        except _BackgroundInputInterrupted:
+            return False
+        except Exception as exc:
+            AppLogger.warning(f"Background drag failed: hwnd={target_hwnd}: {exc}")
+            self._notify_status(f"Background drag failed: {exc}")
+            return False
 
     def _post_drag_on_target_client(
         self,
@@ -1740,11 +1710,10 @@ class AutoClicker:
         """Send ordered drag messages directly to target window client area."""
         # Resolve deepest child/control at drag start point (same strategy as click).
         click_hwnd, start_lx, start_ly = self._resolve_click_target(int(hwnd), int(from_x), int(from_y))
-        try:
-            end_sx, end_sy = win32gui.ClientToScreen(int(hwnd), (int(to_x), int(to_y)))
-            end_lx, end_ly = win32gui.ScreenToClient(int(click_hwnd), (int(end_sx), int(end_sy)))
-        except Exception:
-            end_lx, end_ly = int(start_lx), int(start_ly)
+        end_lx, end_ly = int(to_x), int(to_y)
+        if click_hwnd != hwnd:
+            end_screen = win32gui.ClientToScreen(hwnd, (end_lx, end_ly))
+            end_lx, end_ly = win32gui.ScreenToClient(click_hwnd, end_screen)
 
         button = str(mouse_button).lower()
         if button == "right":
@@ -1761,31 +1730,29 @@ class AutoClicker:
             mk = win32con.MK_LBUTTON
 
         start_lp = win32api.MAKELONG(int(start_lx), int(start_ly))
-        steps = max(3, min(20, int(max(0, int(drag_ms)) / 60) + 3))
-        delay = max(0.0, max(0, int(drag_ms)) / 1000.0 / steps)
-
+        duration_ms = max(0, int(drag_ms))
+        steps = max(3, min(20, duration_ms // 60 + 3))
         compatible = self.background_mouse_compatibility
-        send = self._send_background_mouse_message if compatible else win32gui.SendMessage
-        send(click_hwnd, win32con.WM_MOUSEMOVE, 0, start_lp)
-        if compatible:
-            self._wait_background_mouse(0.03)
+        delay = max(0.016 if compatible else 0, duration_ms / 1000.0 / steps)
+        # The target may pump queued mouse messages from inside its button-down handler.
+        # Posting lets the move and up reach that loop while down is still being handled.
+        win32gui.PostMessage(click_hwnd, win32con.WM_MOUSEMOVE, 0, start_lp)
+        self._wait_background_mouse(0.03 if compatible else 0)
+        win32gui.PostMessage(click_hwnd, down_msg, mk, start_lp)
         release_lp = start_lp
         try:
-            send(click_hwnd, down_msg, mk, start_lp)
             if compatible:
                 self._wait_background_mouse(0.05)
             for i in range(1, steps + 1):
                 ratio = i / float(steps)
                 mx = int(start_lx + (end_lx - start_lx) * ratio)
                 my = int(start_ly + (end_ly - start_ly) * ratio)
-                release_lp = win32api.MAKELONG(mx, my)
-                send(click_hwnd, win32con.WM_MOUSEMOVE, mk, release_lp)
-                if compatible:
-                    self._wait_background_mouse(max(0.016, delay))
-                elif delay > 0:
-                    time.sleep(delay)
+                move_lp = win32api.MAKELONG(mx, my)
+                win32gui.PostMessage(click_hwnd, win32con.WM_MOUSEMOVE, mk, move_lp)
+                release_lp = move_lp
+                self._wait_background_mouse(delay)
         finally:
-            send(click_hwnd, up_msg, 0, release_lp)
+            win32gui.PostMessage(click_hwnd, up_msg, 0, release_lp)
 
     def _execute_key_action(self, action: ClickAction, target_hwnd: Optional[int] = None) -> bool:
         """Execute keyboard action types: key_press, hotkey, key_hold."""

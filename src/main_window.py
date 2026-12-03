@@ -142,7 +142,7 @@ class MainWindow(QMainWindow):
         self.auto_clicker = AutoClicker(
             self.config.get("click_delay_ms", 100),
             self.config.get("priority_cooldown_ms", 800),
-            self.config.get("drag_mode", "hybrid"),
+            self.config.get("drag_mode", "background"),
             self.config.get("use_real_mouse", False),
             self.config.get("image_confidence", 0.8),
             self.config.get("ocr_language", "eng+vie"),
@@ -1480,16 +1480,14 @@ class MainWindow(QMainWindow):
 
         drag_label = QLabel("Drag Mode (target window):")
         self.drag_mode_combo = QComboBox()
-        self.drag_mode_combo.addItem("Hybrid (Background first)")
-        self.drag_mode_combo.addItem("Background only")
-        self.drag_mode_combo.addItem("Real drag (occupy mouse)")
-        mode = str(self.config.get("drag_mode", "hybrid")).lower()
-        if mode == "background":
-            self.drag_mode_combo.setCurrentIndex(1)
-        elif mode == "real":
-            self.drag_mode_combo.setCurrentIndex(2)
-        else:
-            self.drag_mode_combo.setCurrentIndex(0)
+        self.drag_mode_combo.addItem("Background only", "background")
+        self.drag_mode_combo.addItem("Excel (select cell range)", "excel_range")
+        self.drag_mode_combo.addItem("Real drag (occupy mouse)", "real")
+        self.drag_mode_combo.setCurrentIndex(self.drag_mode_combo.findData(self.auto_clicker.drag_mode))
+        self.drag_mode_combo.setToolTip(
+            "Excel (select cell range) selects cells between the recorded drag points without moving the cursor.\n"
+            "Other target programs continue to use background drag in this mode."
+        )
         self.drag_mode_combo.currentIndexChanged.connect(self.on_drag_mode_changed)
         self.drag_mode_combo.setFixedWidth(240)
         runtime_form.addRow(drag_label, self.drag_mode_combo)
@@ -1513,7 +1511,7 @@ class MainWindow(QMainWindow):
         self.background_compatibility_checkbox.setToolTip(
             "Try slower background mouse gestures for game clients. The cursor stays free.\n"
             "Some games still do not accept background input.\n"
-            "For background dragging, choose Background only or Hybrid in Drag Mode."
+            "To select cells in Excel, choose Excel (select cell range) in Drag Mode."
         )
         self.background_compatibility_checkbox.toggled.connect(self.on_background_compatibility_changed)
         runtime_layout.addWidget(self.background_compatibility_checkbox)
@@ -4186,11 +4184,9 @@ class MainWindow(QMainWindow):
 
     def on_drag_mode_changed(self, index: int):
         """Handle drag mode changed."""
-        mode = "hybrid"
-        if int(index) == 1:
-            mode = "background"
-        elif int(index) == 2:
-            mode = "real"
+        mode = self.drag_mode_combo.itemData(index)
+        if mode is None:
+            return
         self.auto_clicker.set_drag_mode(mode)
         self.config.set("drag_mode", mode)
 

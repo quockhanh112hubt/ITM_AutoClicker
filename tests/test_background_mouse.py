@@ -126,15 +126,62 @@ class BackgroundMouseTests(unittest.TestCase):
         self.wait.side_effect = [True, True, False]
         with self.assertRaises(_BackgroundInputInterrupted):
             self.engine._post_drag_on_target_client(101, 10, 20, 50, 80, drag_ms=60)
-        self.assertEqual(self.messages[-1][1:3], (win32con.WM_LBUTTONUP, 0))
-        self.assertEqual(self.messages[-1][3], self.messages[-2][3])
+        self.assertEqual(self.post.call_args.args[1:3], (win32con.WM_LBUTTONUP, 0))
+        self.assertEqual(self.post.call_args.args[3], self.post.call_args_list[-2].args[3])
 
-    def test_hybrid_compatibility_never_falls_back_to_real_drag(self):
+    def test_legacy_drag_config_and_actions_follow_background_setting(self):
+        self.engine.set_drag_mode("hybrid")
+        self.engine.background_mouse_compatibility = False
+        action = ClickAction(ClickType.POSITION, drag_client_x=50, drag_client_y=80, drag_mode="real")
+        with patch.object(self.engine, "_post_drag_on_target_client", side_effect=RuntimeError("timeout")), \
+             patch.object(self.engine, "_execute_real_drag_for_target") as real_drag:
+            self.assertFalse(self.engine._execute_drag_for_target(action, 101, 10, 20))
+            real_drag.assert_not_called()
+
+    def test_drag_action_types_queue_a_complete_gesture_without_using_real_mouse(self):
+        for click_type, run in (
+            (ClickType.POSITION, self.engine._execute_position_click),
+            (ClickType.IMAGE, lambda action: self.engine._execute_image_click(action, (111, 222))),
+            (ClickType.IMAGE_DIRECT, lambda action: self.engine._execute_image_direct_click(action, (111, 222))),
+        ):
+            with self.subTest(click_type=click_type), \
+                 patch("src.auto_clicker.os.path.exists", return_value=True), \
+                 patch.object(self.engine, "_validate_target_window", return_value=(True, "")), \
+                 patch("src.auto_clicker.win32gui.ScreenToClient", return_value=(10, 20)):
+                self.post.reset_mock()
+                action = ClickAction(click_type, target_hwnd=101, action_mode="mouse_drag",
+                                     client_x=10, client_y=20, click_client_x=10, click_client_y=20,
+                                     drag_client_x=50, drag_client_y=80, image_path="template.png")
+                self.assertTrue(run(action))
+                calls = [call.args for call in self.post.call_args_list]
+                self.assertEqual(calls[0], (101, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(10, 20)))
+                self.assertEqual(calls[1], (101, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, calls[0][3]))
+                self.assertEqual(calls[-2], (101, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, win32api.MAKELONG(50, 80)))
+                self.assertEqual(calls[-1], (101, win32con.WM_LBUTTONUP, 0, calls[-2][3]))
+        self.send.assert_not_called()
+
+    def test_background_drag_without_target_does_not_use_real_mouse(self):
+        action = ClickAction(ClickType.POSITION, x=10, y=20, action_mode="mouse_drag", drag_to_x=50, drag_to_y=80)
+        self.assertFalse(self.engine._execute_position_click(action))
+        self.post.assert_not_called()
+
+    def test_excel_range_mode_routes_left_drag_to_the_workbook(self):
+        self.engine.set_drag_mode("excel_range")
         action = ClickAction(ClickType.POSITION, drag_client_x=50, drag_client_y=80)
-        with patch.object(self.engine, "_post_drag_on_target_client", side_effect=RuntimeError("timeout")):
-            with patch.object(self.engine, "_execute_real_drag_for_target") as real_drag:
-                self.assertFalse(self.engine._execute_drag_for_target(action, 101, 10, 20))
-                real_drag.assert_not_called()
+        with patch("src.auto_clicker.win32gui.GetClassName", return_value="XLMAIN"), \
+             patch("src.auto_clicker.select_excel_range", return_value=True) as select:
+            self.assertTrue(self.engine._execute_drag_for_target(action, 101, 10, 20))
+        self.assertEqual(select.call_args.args, (101, (10, 20), (50, 80)))
+        self.post.assert_not_called()
+
+    def test_excel_range_mode_keeps_window_drag_for_other_targets(self):
+        self.engine.set_drag_mode("excel_range")
+        action = ClickAction(ClickType.POSITION, drag_client_x=50, drag_client_y=80)
+        with patch("src.auto_clicker.win32gui.GetClassName", return_value="OtherWindow"), \
+             patch("src.auto_clicker.select_excel_range") as select:
+            self.assertTrue(self.engine._execute_drag_for_target(action, 101, 10, 20))
+        select.assert_not_called()
+        self.assertEqual(self.post.call_args.args, (101, win32con.WM_LBUTTONUP, 0, win32api.MAKELONG(50, 80)))
 
     def test_standard_click_remains_asynchronous(self):
         self.engine.background_mouse_compatibility = False
@@ -161,6 +208,8 @@ class NativeBackgroundMouseTests(unittest.TestCase):
     def test_real_window_delivery_and_child_coordinate_mapping(self):
         ready = threading.Event()
         finish = threading.Event()
+        drag_release = threading.Event()
+        drag_release_in_down = threading.Event()
         received = []
         state = {}
         relevant = {win32con.WM_MOUSEMOVE, win32con.WM_LBUTTONDOWN, win32con.WM_LBUTTONUP}
@@ -171,6 +220,16 @@ class NativeBackgroundMouseTests(unittest.TestCase):
             def procedure(hwnd, msg, wp, lp):
                 if msg in relevant:
                     received.append((hwnd, msg, wp, lp, time.monotonic()))
+                    if state.get("drag"):
+                        if msg == win32con.WM_LBUTTONUP:
+                            drag_release.set()
+                        elif msg == win32con.WM_LBUTTONDOWN:
+                            deadline = time.monotonic() + 1
+                            while not drag_release.is_set() and time.monotonic() < deadline:
+                                win32gui.PumpWaitingMessages()
+                                time.sleep(0.001)
+                            if drag_release.is_set():
+                                drag_release_in_down.set()
                     return 0
                 return win32gui.DefWindowProc(hwnd, msg, wp, lp)
             try:
@@ -213,6 +272,16 @@ class NativeBackgroundMouseTests(unittest.TestCase):
             self.assertTrue(all(r[3] == win32api.MAKELONG(5, 9) for r in received))
             self.assertGreaterEqual(received[1][4] - received[0][4], 0.025)
             self.assertGreaterEqual(received[2][4] - received[1][4], 0.045)
+            received.clear()
+            state["drag"] = True
+            engine._post_drag_on_target_client(state["root"], 25, 39, 95, 110, drag_ms=100)
+            self.assertTrue(drag_release_in_down.wait(2), "Drag release was not delivered to the nested loop")
+            self.assertEqual(received[1][:4], (state["child"], win32con.WM_LBUTTONDOWN,
+                                              win32con.MK_LBUTTON, win32api.MAKELONG(5, 9)))
+            self.assertEqual(received[-2][:4], (state["child"], win32con.WM_MOUSEMOVE,
+                                               win32con.MK_LBUTTON, win32api.MAKELONG(75, 80)))
+            self.assertEqual(received[-1][:4], (state["child"], win32con.WM_LBUTTONUP,
+                                               0, win32api.MAKELONG(75, 80)))
             # Observe rather than assert: the user may move the mouse during this test.
             print(f"\nNative delivery: cursor {before_cursor} -> {win32gui.GetCursorPos()}, "
                   f"foreground {before_focus} -> {win32gui.GetForegroundWindow()}")

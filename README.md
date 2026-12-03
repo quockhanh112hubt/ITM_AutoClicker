@@ -64,9 +64,14 @@ giới hạn chờ, nghỉ 30 ms sau khi di chuyển và giữ click 50 ms để
 xử lý. Mouse Hold vẫn dùng thời gian giữ đã cấu hình. Không di chuyển con trỏ thật
 hoặc kích hoạt cửa sổ đích trong đường xử lý này.
 
-Để thử kéo thả nền, chọn **Background only** hoặc **Hybrid** ở Drag Mode. Khi bật
-chế độ tương thích, Hybrid sẽ báo lỗi nếu gửi kéo thả nền thất bại, không tự đổi
-sang kéo bằng chuột thật. **Real drag** vẫn là chế độ dùng chuột thật được chọn rõ ràng.
+Để kéo thả nền, chọn cửa sổ Target, tắt **Use real mouse for all actions** và
+chọn **Background only** ở Drag Mode. Cấu hình **Hybrid** cũ sẽ dùng **Background only**.
+**Real drag (occupy mouse)** dùng chuột thật riêng cho thao tác kéo thả.
+
+Để bôi chọn ô trong Excel, chọn **Excel (select cell range)** ở Drag Mode, chọn
+cửa sổ workbook làm Target và ghi điểm kéo, điểm thả trên các ô của sheet đang mở.
+Tùy chọn này dùng API chọn vùng của Excel và giữ nguyên con trỏ thật. Các cửa sổ
+khác vẫn dùng kéo nền.
 Các action bàn phím vẫn có thể đưa cửa sổ đích lên trước như trước đây.
 
 Hãy thử một action trên nút mở menu không mua vật phẩm, với con trỏ thật đặt ngoài

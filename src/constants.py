@@ -6,7 +6,7 @@ Application-wide constants for ITM AutoClicker
 DEFAULT_CLICK_DELAY_MS = 100
 DEFAULT_PRIORITY_COOLDOWN_MS = 800
 DEFAULT_IMAGE_CONFIDENCE = 0.8
-DEFAULT_DRAG_MODE = "hybrid"
+DEFAULT_DRAG_MODE = "background"
 
 # Image matching constants
 IMAGE_CONFIDENCE_MIN = 0.0
