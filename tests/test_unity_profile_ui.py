@@ -8,17 +8,117 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLineEdit
+from PyQt6.QtTest import QTest
 from src.main_window import MainWindow
 from src.config import Config
 from src.unity_profiles import ProfileStore
 from src.window_picker import Window
 from src.click_script import ClickAction, ClickType
 from PyQt6.QtCore import Qt
+from pynput.keyboard import Key
 from test_unity_profiles import candidate
 
 
 class UnityProfileUITests(unittest.TestCase):
+    def test_action_tool_hotkeys_toggle_once_per_key_press(self):
+        w = self.window
+        listener = w.keyboard_listener
+        for logical, (_, _, click_type, button_attr) in w.ACTION_TOOL_HOTKEYS.items():
+            with self.subTest(logical=logical):
+                button = getattr(w, button_attr)
+                key = getattr(Key, w.hotkey_bindings[logical])
+                with patch.object(w, "_start_add_action_flow") as start, \
+                     patch.object(w, "_is_recording_active", return_value=False) as active, \
+                     patch.object(w, "_cancel_recording_for_action_switch",
+                                  side_effect=w._release_active_action_tool_button) as finish:
+                    listener.on_press(key)
+                    listener.on_press(key)  # auto-repeat while held
+                    self.app.processEvents()
+                    start.assert_called_once_with(click_type, from_hotkey=True)
+                    self.assertTrue(button.isChecked())
+                    active.return_value = True
+                    listener.on_release(key)
+                    listener.on_press(key)
+                    self.app.processEvents()
+                    finish.assert_called_once()
+                    self.assertFalse(button.isChecked())
+                    listener.on_release(key)
+
+    def test_screen_record_hotkey_starts_directly_and_ignores_its_own_key(self):
+        w = self.window
+        w._full_screen_target = True
+        w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
+        w.action_hotkey_combos["record_position"].setCurrentText("F10")
+        self.assertEqual(w.action_hotkey_combos["record_position"].currentText(), "F6")
+        w.hotkey_record_combo.setCurrentText("F4")
+        listener = w.keyboard_listener
+        with patch("src.main_window.ScreenActionRecorder") as recorder, \
+             patch("src.main_window.QMessageBox.information") as dialog:
+            recorder.return_value.stop.return_value = []
+            listener.on_press(Key.f4)
+            self.app.processEvents()
+            self.assertTrue(w._screen_recording_active)
+            recorder.assert_called_once_with(toggle_key="f4")
+            listener.on_release(Key.f4)
+            listener.on_press(Key.f4)
+            self.app.processEvents()
+            self.assertFalse(w._screen_recording_active)
+            recorder.return_value.stop.assert_called_once()
+            dialog.assert_not_called()
+
+    def test_collapsed_branch_stays_collapsed_after_rebuild_and_reorder(self):
+        w = self.window
+        w._add_action_to_selected_branch(ClickAction(ClickType.POSITION))
+        w.script_groups.append({"name": "Other branch", "actions": []})
+        w.update_table()
+        tree = w.script_tree
+        tree.topLevelItem(0).setExpanded(False)
+        w.update_table()
+        self.assertFalse(tree.topLevelItem(0).isExpanded())
+        moved = tree.takeTopLevelItem(0)
+        tree.addTopLevelItem(moved)
+        w._rebuild_groups_from_tree()
+        w.update_table()
+        self.assertEqual(tree.topLevelItem(1).text(0), "Branch 1")
+        self.assertFalse(tree.topLevelItem(1).isExpanded())
+
+    def test_inline_rename_updates_model_and_if_references(self):
+        w = self.window
+        w._add_action_to_selected_branch(ClickAction(ClickType.POSITION))
+        first = w.script_groups[0]["actions"][0]
+        rule = ClickAction(ClickType.IF, source_action_id=first["id"], source_action_name=first["name"])
+        w._add_action_to_selected_branch(rule)
+        w.update_table()
+        w.show()
+        tree = w.script_tree
+        group = tree.topLevelItem(0)
+        row = group.child(0)
+
+        def rename(item, text, key=Qt.Key.Key_Return):
+            tree.setCurrentItem(item)
+            self.app.processEvents()
+            point = tree.visualItemRect(item).center()
+            point.setX(tree.visualItemRect(item).left() + 50)
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            self.app.processEvents()
+            editor = next(e for e in tree.findChildren(QLineEdit)
+                          if e.isVisible() and e.parent() is tree.viewport())
+            editor.setText(text)
+            QTest.keyClick(editor, key)
+            self.app.processEvents()
+
+        rename(group, "  Build steps  ")
+        self.assertEqual(w.script_groups[0]["name"], "Build steps")
+        rename(row, "Click Start")
+        self.assertEqual(first["name"], "Click Start")
+        self.assertEqual(rule.data["source_action_name"], "Click Start")
+        rename(row, "Discarded", key=Qt.Key.Key_Escape)
+        self.assertEqual(row.text(0), "Click Start")
+        rename(row, group.child(1).text(0))
+        self.assertEqual(row.text(0), "Click Start")
+
     def test_mono_detection_selects_separate_profile_and_enables_save(self):
         w = self.window
         info = candidate()

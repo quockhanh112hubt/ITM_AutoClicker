@@ -26,7 +26,7 @@ class ScreenActionRecorder:
     _WM_QUIT = 0x0012
     _HC_ACTION = 0
 
-    def __init__(self) -> None:
+    def __init__(self, *, toggle_key="f10") -> None:
         self.is_recording = False
         self._lock = threading.Lock()
         self._keyboard_listener: Optional[keyboard.Listener] = None
@@ -44,7 +44,7 @@ class ScreenActionRecorder:
         self._mouse_down: Dict[str, Dict[str, Any]] = {}
         self._pressed_modifiers: set[str] = set()
         self._key_down_map: Dict[str, Dict[str, Any]] = {}
-        self._ignored_toggle_keys = {"f10"}
+        self._ignored_toggle_keys = {toggle_key}
         self._prev_mouse_pressed = {
             "left": False,
             "right": False,

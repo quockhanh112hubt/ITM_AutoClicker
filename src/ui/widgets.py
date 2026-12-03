@@ -2,11 +2,18 @@
 Custom widget components for the GUI
 """
 from PyQt6.QtWidgets import (
-    QTreeWidget, QToolButton, QPushButton, QAbstractItemView, QMessageBox, QApplication
+    QTreeWidget, QToolButton, QPushButton, QAbstractItemView, QMessageBox, QApplication, QSpinBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCursor, QPixmap
 from pynput import mouse
+
+
+class ScrollThroughSpinBox(QSpinBox):
+    """Leave wheel scrolling to the containing view, even when focused."""
+
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class ScriptTreeWidget(QTreeWidget):

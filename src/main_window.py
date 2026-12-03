@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QLabel, QSpinBox, QFileDialog, QMessageBox, QDialog,
     QDialogButtonBox, QRadioButton, QButtonGroup, QStatusBar, QFormLayout,
     QComboBox, QTreeWidget, QTreeWidgetItem, QInputDialog, QToolButton, QCheckBox, QMenu, QApplication, QLineEdit,
-    QAbstractItemView, QSystemTrayIcon
+    QAbstractItemView, QSystemTrayIcon, QScrollArea
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QEvent
 from PyQt6.QtGui import QFont, QPixmap, QIcon, QCursor, QColor, QBrush, QGuiApplication, QPainter, QPainterPath, QPen, QPalette
@@ -29,7 +29,7 @@ from src.window_picker import WindowPickerDialog, Window, WindowPicker
 from src.action_options import choose_advanced_action, choose_advanced_action_by_choice
 from src.ui.dialogs import SettingsDialog
 from src.ui.recorders import PositionRecorder, ImageRecorder
-from src.ui.widgets import ScriptTreeWidget, DragCreateToolButton, DragSelectTargetButton
+from src.ui.widgets import ScriptTreeWidget, ScrollThroughSpinBox, DragCreateToolButton, DragSelectTargetButton
 from src.screen_action_recorder import ScreenActionRecorder
 from src.app_info import APP_NAME, APP_VERSION, GITHUB_REPO, GITHUB_RELEASES_URL
 from src.update_checker import check_github_update, UpdateInfo, get_ssl_context
@@ -113,6 +113,12 @@ class MainWindow(QMainWindow):
     update_check_completed_signal = pyqtSignal(object)
     update_download_completed_signal = pyqtSignal(object)
     unity_client_scan_completed_signal = pyqtSignal(object)
+    ACTION_TOOL_HOTKEYS = {
+        "record_position": ("Record multi Action", "f6", ClickType.POSITION, "btn_tool_position"),
+        "record_image": ("Image Based", "f7", ClickType.IMAGE, "btn_tool_image"),
+        "record_image_direct": ("Image Direct", "f8", ClickType.IMAGE_DIRECT, "btn_tool_image_direct"),
+        "record_image_recognition": ("Image Recognition", "f11", ClickType.IMAGE_RECOGNITION, "btn_tool_image_recognition"),
+    }
     
     def __init__(self):
         super().__init__()
@@ -150,7 +156,9 @@ class MainWindow(QMainWindow):
         self.hotkey_bindings = self._load_hotkey_bindings()
         
         # Initialize keyboard listener for Start/Pause/Resume and Stop
-        self.keyboard_listener = KeyboardListener()
+        self.keyboard_listener = KeyboardListener({
+            key: self.hotkey_bindings[key] for key in self.ACTION_TOOL_HOTKEYS
+        })
         self.keyboard_listener.set_binding('home', self.hotkey_bindings['home'])
         self.keyboard_listener.set_binding('end', self.hotkey_bindings['end'])
         self.keyboard_listener.set_binding('f10', self.hotkey_bindings['record'])
@@ -159,6 +167,8 @@ class MainWindow(QMainWindow):
         self.keyboard_listener.register_callback('end', self.on_end_hotkey_pressed)
         self.keyboard_listener.register_callback('f10', self.on_screen_record_hotkey_pressed)
         self.keyboard_listener.register_callback('f9', self.on_float_hotkey_pressed)
+        for key in self.ACTION_TOOL_HOTKEYS:
+            self.keyboard_listener.register_callback(key, lambda key=key: self.on_action_tool_hotkey(key))
         
         # Grouped scripts (branches)
         self.script_groups: list[dict] = []
@@ -1124,6 +1134,7 @@ class MainWindow(QMainWindow):
         self.script_tree.setColumnWidth(6, 80)
         self.script_tree.setColumnWidth(7, 340)
         self.script_tree.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
+        self.script_tree.setExpandsOnDoubleClick(False)
         self.script_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.script_tree.setDragEnabled(True)
         self.script_tree.viewport().setAcceptDrops(True)
@@ -1132,6 +1143,8 @@ class MainWindow(QMainWindow):
         self.script_tree.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.script_tree.itemChanged.connect(self.on_script_tree_item_changed)
         self.script_tree.itemDoubleClicked.connect(self.on_script_tree_item_double_clicked)
+        self.script_tree.itemExpanded.connect(lambda item: self._remember_script_tree_expansion(item, True))
+        self.script_tree.itemCollapsed.connect(lambda item: self._remember_script_tree_expansion(item, False))
         self.script_tree.currentItemChanged.connect(self.on_script_tree_current_item_changed)
         self.script_tree.order_changed.connect(self.on_script_tree_order_changed)
         self.script_tree.replace_action_requested.connect(self.on_replace_action_requested)
@@ -1426,6 +1439,15 @@ class MainWindow(QMainWindow):
         )
         self.hotkey_float_combo.setFixedWidth(180)
         hotkey_form.addRow(hk_float_label, self.hotkey_float_combo)
+        self.action_hotkey_combos = {}
+        for key, (label, _, _, _) in self.ACTION_TOOL_HOTKEYS.items():
+            combo = QComboBox()
+            combo.addItems([f"F{i}" for i in range(1, 13)])
+            combo.setCurrentText(self._to_hotkey_display(self.hotkey_bindings[key]))
+            combo.currentTextChanged.connect(lambda text, key=key: self.on_hotkey_changed(key, text))
+            combo.setFixedWidth(180)
+            self.action_hotkey_combos[key] = combo
+            hotkey_form.addRow(f"{label} Toggle:", combo)
         hotkey_layout.addLayout(hotkey_form)
         hotkey_layout.addStretch(1)
 
@@ -1517,7 +1539,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(runtime_card)
 
         layout.addStretch()
-        tab.setLayout(layout)
+        content = QWidget()
+        content.setLayout(layout)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        tab_layout = QVBoxLayout(tab)
+        tab_layout.setContentsMargins(0, 0, 0, 0)
+        tab_layout.addWidget(scroll)
         return tab
 
     def create_unity_clients_tab(self):
@@ -1715,6 +1745,26 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
     
+    def _script_tree_entry(self, item: QTreeWidgetItem):
+        payload = item.data(0, Qt.ItemDataRole.UserRole)
+        if not payload:
+            return None
+        group_index = payload[1]
+        if not 0 <= group_index < len(self.script_groups):
+            return None
+        group = self.script_groups[group_index]
+        if payload[0] == "group":
+            return group
+        actions = group.get("actions", [])
+        action_index = payload[2]
+        return actions[action_index] if 0 <= action_index < len(actions) else None
+
+    def _remember_script_tree_expansion(self, item: QTreeWidgetItem, expanded: bool):
+        if not self._updating_table:
+            entry = self._script_tree_entry(item)
+            if entry is not None:
+                entry["_tree_expanded"] = expanded
+
     def update_table(self):
         """Update tree list for script branches/actions."""
         self._updating_table = True
@@ -1730,6 +1780,7 @@ class MainWindow(QMainWindow):
                 group_item.setFlags(
                     Qt.ItemFlag.ItemIsEnabled
                     | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsEditable
                     | Qt.ItemFlag.ItemIsUserCheckable
                     | Qt.ItemFlag.ItemIsDragEnabled
                     | Qt.ItemFlag.ItemIsDropEnabled
@@ -1772,6 +1823,7 @@ class MainWindow(QMainWindow):
                     action_item.setFlags(
                         Qt.ItemFlag.ItemIsEnabled
                         | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsEditable
                         | Qt.ItemFlag.ItemIsUserCheckable
                         | Qt.ItemFlag.ItemIsDragEnabled
                         | Qt.ItemFlag.ItemIsDropEnabled
@@ -1816,7 +1868,7 @@ class MainWindow(QMainWindow):
                         action_item.setText(3, "-")
 
                     delay_ms = int(action.data.get("delay_ms", self.config.get("click_delay_ms", 100)) or 0)
-                    delay_spin = QSpinBox()
+                    delay_spin = ScrollThroughSpinBox()
                     delay_spin.setMinimum(0)
                     delay_spin.setMaximum(600000)
                     delay_spin.setValue(delay_ms)
@@ -1825,7 +1877,7 @@ class MainWindow(QMainWindow):
                     )
                     self.script_tree.setItemWidget(action_item, 4, delay_spin)
 
-                    limit_spin = QSpinBox()
+                    limit_spin = ScrollThroughSpinBox()
                     limit_spin.setMinimum(0)
                     limit_spin.setMaximum(1000000)
                     limit_spin.setSpecialValueText("Unlimited")
@@ -1846,13 +1898,14 @@ class MainWindow(QMainWindow):
 
                     for child_index in action_children.get(entry.get("id"), []):
                         add_action_node(child_index, action_item)
+                    action_item.setExpanded(entry.get("_tree_expanded", False))
 
                 for root_index in action_children.get(None, []):
                     add_action_node(root_index, group_item)
                 for fallback_index in range(len(actions)):
                     add_action_node(fallback_index, group_item)
                 
-                group_item.setExpanded(True)
+                group_item.setExpanded(group.get("_tree_expanded", True))
             
             if preferred_branch is not None and 0 <= preferred_branch < len(self.script_groups):
                 top = self.script_tree.topLevelItem(int(preferred_branch))
@@ -1881,16 +1934,25 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._start_add_action_flow(dialog.get_selected_type())
 
-    def on_toolbar_add_action(self, click_type: ClickType, source_button: QToolButton):
+    def on_action_tool_hotkey(self, logical_key: str):
+        if self.auto_clicker.is_running or self._screen_recording_active or QApplication.activeModalWidget():
+            return
+        _, _, click_type, button_attr = self.ACTION_TOOL_HOTKEYS[logical_key]
+        button = getattr(self, button_attr)
+        if self._active_action_tool_button is button and self._is_recording_active():
+            self._cancel_recording_for_action_switch()
+        else:
+            self.on_toolbar_add_action(click_type, button, from_hotkey=True)
+
+    def on_toolbar_add_action(self, click_type: ClickType, source_button: QToolButton, *, from_hotkey=False):
         """Handle toolbar quick-add action buttons."""
         if self._screen_recording_active:
-            self.statusBar.showMessage("Screen recording is active. Press F10 to stop first.")
+            shortcut = self._to_hotkey_display(self.hotkey_bindings["record"])
+            self.statusBar.showMessage(f"Screen recording is active. Press {shortcut} to stop first.")
             source_button.setChecked(False)
             return
         if self._screen_record_armed:
-            self._screen_record_armed = False
-            self.btn_tool_record_screen.setChecked(False)
-            self.statusBar.showMessage("Record Screen Action canceled")
+            self._cancel_recording_for_action_switch()
 
         if self._active_action_tool_button is source_button and self._is_recording_active():
             source_button.setChecked(True)
@@ -1902,9 +1964,9 @@ class MainWindow(QMainWindow):
         
         self._active_action_tool_button = source_button
         source_button.setChecked(True)
-        self._start_add_action_flow(click_type)
+        self._start_add_action_flow(click_type, from_hotkey=from_hotkey)
 
-    def _start_add_action_flow(self, click_type: ClickType):
+    def _start_add_action_flow(self, click_type: ClickType, *, from_hotkey=False):
         """Shared flow for adding action by type."""
         if not self._ensure_target_selected():
             self._release_active_action_tool_button()
@@ -1923,7 +1985,7 @@ class MainWindow(QMainWindow):
         
         self.pending_branch_index = int(branch_index)
         if click_type == ClickType.POSITION:
-            self.start_position_recording()
+            self.start_position_recording(show_instructions=not from_hotkey)
         else:
             self.start_image_recording(click_type)
 
@@ -1976,16 +2038,30 @@ class MainWindow(QMainWindow):
             return
 
         if self._screen_recording_active:
-            self.statusBar.showMessage("Screen recording is running. Press F10 to stop.")
+            shortcut = self._to_hotkey_display(self.hotkey_bindings["record"])
+            self.statusBar.showMessage(f"Screen recording is running. Press {shortcut} to stop.")
             self.btn_tool_record_screen.setChecked(True)
             return
 
+        if not self._arm_screen_recording():
+            return
+        QMessageBox.information(
+            self,
+            "Record Screen Action",
+            f"Close this message, then press {self._to_hotkey_display(self.hotkey_bindings['record'])} to start recording.\n"
+            f"Press {self._to_hotkey_display(self.hotkey_bindings['record'])} again to stop recording."
+        )
+        self.statusBar.showMessage(
+            f"Record Screen armed: press {self._to_hotkey_display(self.hotkey_bindings['record'])} to start"
+        )
+
+    def _arm_screen_recording(self) -> bool:
         if self._is_recording_active():
             self._cancel_recording_for_action_switch()
 
         if not self._ensure_target_selected():
             self.btn_tool_record_screen.setChecked(False)
-            return
+            return False
 
         branch_index = self._get_selected_branch_index(require_selection=True)
         if branch_index is None:
@@ -1996,28 +2072,20 @@ class MainWindow(QMainWindow):
             )
             self.statusBar.showMessage("Select a branch first, then use Record screen action")
             self.btn_tool_record_screen.setChecked(False)
-            return
+            return False
 
         self._screen_record_target_branch_index = int(branch_index)
         self._screen_record_armed = True
         self.btn_tool_record_screen.setChecked(True)
-        QMessageBox.information(
-            self,
-            "Record Screen Action",
-            f"Press {self._to_hotkey_display(self.hotkey_bindings['record'])} to start recording.\n"
-            f"Press {self._to_hotkey_display(self.hotkey_bindings['record'])} again to stop recording."
-        )
-        self.statusBar.showMessage(
-            f"Record Screen armed: press {self._to_hotkey_display(self.hotkey_bindings['record'])} to start"
-        )
+        return True
 
     def on_screen_record_hotkey_pressed(self):
-        """Handle global F10 toggle for screen recording."""
-        if not self._screen_record_armed and not self._screen_recording_active:
+        """Start or finish screen recording with the same global shortcut."""
+        if self.auto_clicker.is_running or QApplication.activeModalWidget():
             return
         if self._screen_recording_active:
             self._stop_screen_recording()
-        else:
+        elif self._screen_record_armed or self._arm_screen_recording():
             self._start_screen_recording()
 
     def _start_screen_recording(self):
@@ -2040,7 +2108,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            self.screen_action_recorder = ScreenActionRecorder()
+            self.screen_action_recorder = ScreenActionRecorder(toggle_key=self.hotkey_bindings["record"])
             self.screen_action_recorder.start()
             self._screen_recording_active = True
             self._set_screen_recording_controls_locked(True)
@@ -2188,7 +2256,7 @@ class MainWindow(QMainWindow):
         self.update_table()
         self.statusBar.showMessage(f"Added branch: {title}")
     
-    def start_position_recording(self):
+    def start_position_recording(self, *, show_instructions=True):
         """Start recording positions"""
         if not self.selected_target_window and not self._full_screen_target:
             self.statusBar.showMessage("Position recording cancelled (invalid target window)")
@@ -2204,7 +2272,7 @@ class MainWindow(QMainWindow):
             f"{self._to_hotkey_display(self.hotkey_bindings['page_down'])}: Choose advanced action and record at current position.\n"
             "Press ESC when finished.",
             QMessageBox.StandardButton.Ok
-        )
+        ) if show_instructions else QMessageBox.StandardButton.Ok
         
         if reply == QMessageBox.StandardButton.Ok:
             self.position_recorder = PositionRecorder(
@@ -3135,7 +3203,7 @@ class MainWindow(QMainWindow):
         if not item:
             self.statusBar.showMessage("Select a branch or action to rename")
             return
-        self.on_script_tree_item_double_clicked(item, 0)
+        self.script_tree.editItem(item, 0)
 
     def _update_if_action_name_references(self, action_id: str, new_name: str) -> int:
         """Update IF rows that reference one action id as source or run-action target."""
@@ -3240,6 +3308,13 @@ class MainWindow(QMainWindow):
             return
         
         if column == 0:
+            entry = self._script_tree_entry(item)
+            if entry is None:
+                return
+            default_name = f"Branch {payload[1] + 1}" if payload[0] == "group" else f"Action {payload[2] + 1}"
+            if item.text(0) != str(entry.get("name", default_name)):
+                self._commit_script_tree_name(item, entry, default_name, is_branch=payload[0] == "group")
+                return
             if payload[0] == "group":
                 group_index = int(payload[1])
                 if group_index < 0 or group_index >= len(self.script_groups):
@@ -3309,74 +3384,46 @@ class MainWindow(QMainWindow):
             script.actions[index].data["__invokable_enabled"] = bool(enabled)
 
     def on_script_tree_item_double_clicked(self, item: QTreeWidgetItem, column: int):
-        """Rename branch/action when double-clicking the name column."""
+        """Edit names in the tree, or open IF settings from another column."""
         if item is None:
             return
-        payload = item.data(0, Qt.ItemDataRole.UserRole)
-        if not payload:
+        entry = self._script_tree_entry(item)
+        if entry is None:
             return
+        if column == 0:
+            self.script_tree.editItem(item, 0)
+        else:
+            action = entry.get("action")
+            if isinstance(action, ClickAction) and action.type == ClickType.IF:
+                self.on_edit_if(item)
 
-        if payload[0] == "action":
-            group_index = int(payload[1])
-            action_index = int(payload[2])
-            if 0 <= group_index < len(self.script_groups):
-                actions = self.script_groups[group_index].get("actions", [])
-                if 0 <= action_index < len(actions):
-                    action = actions[action_index].get("action")
-                    if isinstance(action, ClickAction) and action.type == ClickType.IF:
-                        self.on_edit_if(item)
-                        return
-
-        if column != 0:
-            return
-        
-        if payload[0] == "group":
-            group_index = int(payload[1])
-            if group_index < 0 or group_index >= len(self.script_groups):
+    def _commit_script_tree_name(self, item, entry, default_name, *, is_branch):
+        old_name = str(entry.get("name", default_name))
+        new_name = item.text(0).strip()
+        action_id = entry.get("id")
+        duplicate = not is_branch and self._is_action_name_duplicate(
+            new_name, exclude_action_id=str(action_id or ""))
+        self._updating_table = True
+        try:
+            if not new_name or duplicate:
+                item.setText(0, old_name)
+                message = "Action name must be unique." if duplicate else "Name cannot be empty."
+                self.statusBar.showMessage(message)
                 return
-            current_name = self.script_groups[group_index].get("name", f"Branch {group_index + 1}")
-            name, ok = QInputDialog.getText(self, "Rename Branch", "Branch name:", text=str(current_name))
-            if not ok:
-                return
-            new_name = (name or "").strip()
-            if not new_name:
-                return
-            self.script_groups[group_index]["name"] = new_name
+            entry["name"] = new_name
             item.setText(0, new_name)
-            self.statusBar.showMessage(f"Renamed branch: {new_name}")
-            return
-        
-        if payload[0] == "action":
-            group_index = int(payload[1])
-            action_index = int(payload[2])
-            if group_index < 0 or group_index >= len(self.script_groups):
-                return
-            actions = self.script_groups[group_index].get("actions", [])
-            if action_index < 0 or action_index >= len(actions):
-                return
-            current_name = actions[action_index].get("name", f"Action {action_index + 1}")
-            name, ok = QInputDialog.getText(self, "Rename Action", "Action name:", text=str(current_name))
-            if not ok:
-                return
-            new_name = (name or "").strip()
-            if not new_name:
-                return
-            action_id = actions[action_index].get("id")
-            if self._is_action_name_duplicate(new_name, exclude_action_id=str(action_id or "")):
-                QMessageBox.warning(
-                    self,
-                    "Duplicate Action Name",
-                    "Action name must be unique.\nPlease choose another name."
-                )
-                return
-            actions[action_index]["name"] = new_name
-            ref_updates = self._update_if_action_name_references(action_id, new_name)
-            item.setText(0, new_name)
-            if ref_updates > 0:
-                self.update_table()
-                self.statusBar.showMessage(f"Renamed action: {new_name} | Updated {ref_updates} IF reference(s)")
-            else:
-                self.statusBar.showMessage(f"Renamed action: {new_name}")
+            if not is_branch and self._update_if_action_name_references(action_id, new_name):
+                for (gi, ai), row in self._tree_action_items.items():
+                    action = self.script_groups[gi]["actions"][ai]["action"]
+                    if action.type == ClickType.IF:
+                        preview = self.script_tree.itemWidget(row, 2)
+                        if isinstance(preview, QLabel):
+                            preview.setText(str(action.data.get("source_action_name", "-")))
+                        row.setText(7, self._build_action_details(action))
+            kind = "branch" if is_branch else "action"
+            self.statusBar.showMessage(f"Renamed {kind}: {new_name}")
+        finally:
+            self._updating_table = False
 
     def on_script_tree_current_item_changed(self, current: QTreeWidgetItem, previous: QTreeWidgetItem):
         """Track last selected branch to keep add-action flow smooth across refreshes."""
@@ -3560,6 +3607,7 @@ class MainWindow(QMainWindow):
                         "max_executions": src_entry.get("max_executions"),
                         "name": (action_item.text(0) or src_entry.get("name", f"Action {new_ai + 1}")).strip() or f"Action {new_ai + 1}",
                         "enabled": action_item.checkState(0) != Qt.CheckState.Unchecked,
+                        "_tree_expanded": src_entry.get("_tree_expanded", False),
                         "action": action_obj,
                     }
                     actions.append(new_entry)
@@ -3572,6 +3620,7 @@ class MainWindow(QMainWindow):
             new_groups.append({
                 "name": group_name,
                 "enabled": bool(group_enabled),
+                "_tree_expanded": old_group.get("_tree_expanded", True),
                 "actions": actions
             })
             if group_item is self.script_tree.currentItem() or (
@@ -3896,16 +3945,35 @@ class MainWindow(QMainWindow):
             "record": str(self.config.get("hotkey_record", "f10")),
             "float": str(self.config.get("hotkey_float", "f9")),
         }
+        used = set(bindings.values())
+        function_keys = [f"f{i}" for i in range(1, 13)]
+        for key, (_, default, _, _) in self.ACTION_TOOL_HOTKEYS.items():
+            configured = self._from_hotkey_display(self.config.get(f"hotkey_{key}", default))
+            available = [candidate for candidate in (configured, default, *function_keys)
+                         if candidate in function_keys and candidate not in used]
+            bindings[key] = available[0]
+            used.add(bindings[key])
         return bindings
 
     def _update_record_hotkey_ui(self):
-        """Refresh record-screen hotkey hints/tooltips."""
+        """Refresh Action Options and floating-panel shortcut hints."""
         key_text = self._to_hotkey_display(self.hotkey_bindings.get("record", "f10"))
         if self.btn_tool_record_screen:
+            self.btn_tool_record_screen.setText(f"Record screen action ({key_text})")
             self.btn_tool_record_screen.setToolTip(
                 "Record all keyboard/mouse actions on screen.\n"
                 f"Press {key_text} to start recording, press {key_text} again to stop."
             )
+        for key, (label, _, _, button_attr) in self.ACTION_TOOL_HOTKEYS.items():
+            button = getattr(self, button_attr)
+            shortcut = self._to_hotkey_display(self.hotkey_bindings[key])
+            button.setText(f"{label} ({shortcut})")
+            hint = f"Press {shortcut} to start or finish."
+            base = button.property("recordingTooltip")
+            if base is None:
+                base = button.toolTip()
+                button.setProperty("recordingTooltip", base)
+            button.setToolTip(f"{base}\n{hint}")
         if self.btn_float:
             float_text = self._to_hotkey_display(self.hotkey_bindings.get("float", "f9"))
             self.btn_float.setToolTip(
@@ -4321,8 +4389,10 @@ class MainWindow(QMainWindow):
 
         # Prevent duplicate bindings across configurable hotkeys.
         existing = {k: v for k, v in self.hotkey_bindings.items() if k != logical_key}
-        if key_token in existing.values():
-            self.statusBar.showMessage("Hotkey already in use by another function")
+        busy = self._is_recording_active() or self._screen_record_armed
+        if busy or key_token in existing.values():
+            self.statusBar.showMessage("Finish recording before changing hotkeys" if busy
+                                       else "Hotkey already in use by another function")
             # Restore previous selection
             self._updating_table = True
             try:
@@ -4333,6 +4403,7 @@ class MainWindow(QMainWindow):
                     "end": self.hotkey_end_combo,
                     "record": self.hotkey_record_combo,
                     "float": self.hotkey_float_combo,
+                    **self.action_hotkey_combos,
                 }.get(logical_key)
                 if combo:
                     combo.setCurrentText(self._to_hotkey_display(self.hotkey_bindings[logical_key]))
@@ -4351,6 +4422,9 @@ class MainWindow(QMainWindow):
             self._update_run_button_states(self.auto_clicker.is_running)
         if logical_key == "record":
             self.keyboard_listener.set_binding("f10", key_token)
+            self._update_record_hotkey_ui()
+        if logical_key in self.ACTION_TOOL_HOTKEYS:
+            self.keyboard_listener.set_binding(logical_key, key_token)
             self._update_record_hotkey_ui()
         if logical_key == "float":
             self.keyboard_listener.set_binding("f9", key_token)
@@ -5009,7 +5083,7 @@ class MainWindow(QMainWindow):
                 self._update_target_label()
         
         self.on_select_target_window()
-        return self.selected_target_window is not None
+        return self._full_screen_target or self.selected_target_window is not None
 
     def _get_target_window_rect(self) -> tuple[int, int, int, int] | None:
         """Get target window rect as (x, y, w, h)."""

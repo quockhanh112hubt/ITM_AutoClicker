@@ -10,66 +10,38 @@ from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, Qt
 
 class KeyboardListener(QObject):
     """Global keyboard listener for hotkeys"""
-    _page_up_signal = pyqtSignal()
-    _page_down_signal = pyqtSignal()
-    _esc_signal = pyqtSignal()
-    _home_signal = pyqtSignal()
-    _end_signal = pyqtSignal()
-    _f10_signal = pyqtSignal()
-    _f9_signal = pyqtSignal()
-    
-    def __init__(self):
+    _hotkey_signal = pyqtSignal(str)
+
+    def __init__(self, extra_bindings=None):
         super().__init__()
         self.listener: Optional[keyboard.Listener] = None
-        self.key_bindings = {
-            'page_up': 'page_up',
-            'page_down': 'page_down',
-            'esc': 'esc',
-            'home': 'home',
-            'end': 'end',
-            'f10': 'f10',
-            'f9': 'f9'
-        }
-        self.callbacks = {
-            'page_up': [],
-            'page_down': [],
-            'esc': [],
-            'home': [],
-            'end': [],
-            'f10': [],
-            'f9': []
-        }
+        self.key_bindings = {key: key for key in ('page_up', 'page_down', 'esc', 'home', 'end', 'f10', 'f9')}
+        self.key_bindings.update(extra_bindings or {})
+        self.callbacks = {key: [] for key in self.key_bindings}
         self._lock = threading.Lock()
-        self._page_up_signal.connect(self._dispatch_page_up, Qt.ConnectionType.QueuedConnection)
-        self._page_down_signal.connect(self._dispatch_page_down, Qt.ConnectionType.QueuedConnection)
-        self._esc_signal.connect(self._dispatch_esc, Qt.ConnectionType.QueuedConnection)
-        self._home_signal.connect(self._dispatch_home, Qt.ConnectionType.QueuedConnection)
-        self._end_signal.connect(self._dispatch_end, Qt.ConnectionType.QueuedConnection)
-        self._f10_signal.connect(self._dispatch_f10, Qt.ConnectionType.QueuedConnection)
-        self._f9_signal.connect(self._dispatch_f9, Qt.ConnectionType.QueuedConnection)
-    
+        self._pressed_keys = set()
+        self._toggle_keys = {'f10', *(extra_bindings or {})}
+        self._hotkey_signal.connect(self._run_callbacks, Qt.ConnectionType.QueuedConnection)
+
     def on_press(self, key):
-        """Handle key press events"""
-        try:
-            pressed = self._normalize_pressed_key(key)
-            if not pressed:
+        """Queue the bound callback on the Qt thread."""
+        pressed = self._normalize_pressed_key(key)
+        if not pressed:
+            return
+        with self._lock:
+            for logical, physical in self.key_bindings.items():
+                if pressed != physical or not self.callbacks[logical]:
+                    continue
+                if logical in self._toggle_keys:
+                    if pressed in self._pressed_keys:
+                        return
+                    self._pressed_keys.add(pressed)
+                self._hotkey_signal.emit(logical)
                 return
-            if pressed == self.key_bindings.get('page_up'):
-                self._page_up_signal.emit()
-            elif pressed == self.key_bindings.get('page_down'):
-                self._page_down_signal.emit()
-            elif pressed == self.key_bindings.get('esc'):
-                self._esc_signal.emit()
-            elif pressed == self.key_bindings.get('home'):
-                self._home_signal.emit()
-            elif pressed == self.key_bindings.get('end'):
-                self._end_signal.emit()
-            elif pressed == self.key_bindings.get('f10'):
-                self._f10_signal.emit()
-            elif pressed == self.key_bindings.get('f9'):
-                self._f9_signal.emit()
-        except AttributeError:
-            pass
+
+    def on_release(self, key):
+        with self._lock:
+            self._pressed_keys.discard(self._normalize_pressed_key(key))
 
     def _normalize_pressed_key(self, key) -> str:
         """Normalize pressed key from pynput to internal key token."""
@@ -100,10 +72,12 @@ class KeyboardListener(QObject):
         if not value:
             return False
         if len(value) == 1:
-            self.key_bindings[callback_key] = value
+            with self._lock:
+                self.key_bindings[callback_key] = value
             return True
         if hasattr(keyboard.Key, value):
-            self.key_bindings[callback_key] = value
+            with self._lock:
+                self.key_bindings[callback_key] = value
             return True
         return False
 
@@ -111,39 +85,12 @@ class KeyboardListener(QObject):
         """Get current physical key binding for callback key."""
         return str(self.key_bindings.get(callback_key, ""))
     
+    @pyqtSlot(str)
     def _run_callbacks(self, key: str):
         with self._lock:
             callbacks = list(self.callbacks.get(key, []))
         for callback in callbacks:
             callback()
-    
-    @pyqtSlot()
-    def _dispatch_page_up(self):
-        self._run_callbacks('page_up')
-    
-    @pyqtSlot()
-    def _dispatch_page_down(self):
-        self._run_callbacks('page_down')
-    
-    @pyqtSlot()
-    def _dispatch_esc(self):
-        self._run_callbacks('esc')
-
-    @pyqtSlot()
-    def _dispatch_home(self):
-        self._run_callbacks('home')
-    
-    @pyqtSlot()
-    def _dispatch_end(self):
-        self._run_callbacks('end')
-
-    @pyqtSlot()
-    def _dispatch_f10(self):
-        self._run_callbacks('f10')
-
-    @pyqtSlot()
-    def _dispatch_f9(self):
-        self._run_callbacks('f9')
     
     def register_callback(self, key: str, callback: Callable):
         """Register a callback for a specific key"""
@@ -162,7 +109,7 @@ class KeyboardListener(QObject):
     def start(self):
         """Start listening to keyboard events"""
         if self.listener is None:
-            self.listener = keyboard.Listener(on_press=self.on_press)
+            self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
             self.listener.start()
     
     def stop(self):
@@ -174,6 +121,8 @@ class KeyboardListener(QObject):
             except Exception:
                 pass
             self.listener = None
+            with self._lock:
+                self._pressed_keys.clear()
     
     def is_running(self) -> bool:
         """Check if listener is running"""
