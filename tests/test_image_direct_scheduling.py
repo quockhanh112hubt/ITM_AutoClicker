@@ -14,6 +14,76 @@ from src.image_matcher import ImageMatcher
 
 
 class ImageDirectSchedulingTests(unittest.TestCase):
+    def test_mixed_priority_rows_run_in_rank_order_before_repeating(self):
+        engine = AutoClicker(priority_cooldown_ms=0)
+        script = ClickScript()
+        for label, kind, rank in (
+            ("P2 first", ClickType.IMAGE_DIRECT, 2),
+            ("P3", ClickType.IMAGE_DIRECT, 3),
+            ("P1", ClickType.IMAGE, 1),
+            ("P2 second", ClickType.IMAGE, 2),
+        ):
+            script.add_action(ClickAction(kind, image_path=label, priority_level=rank, delay_ms=0))
+        executed = []
+        done = threading.Event()
+
+        def dispatch(action, match_pos):
+            executed.append(action.data["image_path"])
+            if len(executed) == 5:
+                done.set()
+                engine.is_running = False
+            return True
+
+        frame = (None, (0, 0, 200, 100))
+        with patch.object(engine.image_matcher, "capture_match_frame", return_value=frame), \
+             patch.object(engine.image_matcher, "match_in_frame", return_value=(10, 20)), \
+             patch.object(engine, "_execute_image_click", side_effect=dispatch), \
+             patch.object(engine, "_execute_image_direct_click", side_effect=dispatch):
+            try:
+                engine.execute_script(script)
+                self.assertTrue(done.wait(2))
+            finally:
+                engine.stop()
+        self.assertEqual(executed, ["P1", "P2 first", "P2 second", "P3", "P1"])
+
+    def test_no_priority_image_direct_stays_in_script_order(self):
+        engine = AutoClicker()
+        script = ClickScript()
+        for name, kind in (("first", ClickType.POSITION), ("image", ClickType.IMAGE_DIRECT),
+                           ("last", ClickType.POSITION)):
+            script.add_action(ClickAction(kind, name=name, delay_ms=0, __max_executions=1))
+        seen = []
+        done = threading.Event()
+
+        def execute(action):
+            seen.append(action.data["name"])
+            if len(seen) == 3:
+                done.set()
+            return True
+
+        with patch.object(engine, "_execute_position_click", side_effect=execute), \
+             patch.object(engine, "_execute_image_direct_click", side_effect=execute), \
+             patch.object(engine, "_scan_priority_loop") as scanner:
+            try:
+                engine.execute_script(script)
+                self.assertTrue(done.wait(2))
+            finally:
+                engine.stop()
+        self.assertEqual(seen, ["first", "image", "last"])
+        scanner.assert_not_called()
+
+    def test_if_queues_actions_in_priority_order(self):
+        engine = AutoClicker()
+        engine.is_running = True
+        actions = [
+            ClickAction(ClickType.IF, priority_level=rank, then_action="run_action",
+                        __run_action_runtime_index=idx)
+            for rank, idx in ((3, 3), (1, 4), (2, 5))
+        ] + [ClickAction(ClickType.POSITION) for _ in range(3)]
+        with patch.object(engine, "_evaluate_if_image_visible_condition", return_value=True):
+            engine._process_if_triggers(actions)
+        self.assertEqual(engine._pending_runtime_indices, [4, 5, 3])
+
     def test_search_uses_small_region_then_recovers_when_image_moves(self):
         engine = AutoClicker()
         rng = np.random.default_rng(12)
@@ -59,23 +129,23 @@ class ImageDirectSchedulingTests(unittest.TestCase):
         engine = AutoClicker()
         engine.is_running = True
         action = ClickAction(ClickType.IMAGE_DIRECT, image_path='test.png')
-        engine._direct_rows = {0: action}
+        engine._priority_rows = {0: action}
 
         def capture(_):
             time.sleep(0.35)
             return object(), (0, 0, 100, 100)
 
-        scan = threading.Thread(target=engine._scan_direct_loop, args=(engine._direct_stop, engine._direct_rows))
+        scan = threading.Thread(target=engine._scan_priority_loop, args=(engine._priority_stop, engine._priority_rows))
         with patch.object(engine.image_matcher, 'capture_match_frame', side_effect=capture), \
              patch.object(engine.image_matcher, 'match_in_frame', return_value=(10, 20)), \
              patch.object(engine, '_execute_image_direct_click', return_value=True) as click:
             scan.start()
             try:
-                self.assertTrue(engine._direct_wake.wait(2))
-                engine._dispatch_direct_match()
+                self.assertTrue(engine._priority_wake.wait(2))
+                engine._dispatch_priority_match()
                 click.assert_called_once_with(action, match_pos=(10, 20))
             finally:
-                engine._direct_stop.set()
+                engine._priority_stop.set()
                 scan.join(2)
 
     def test_scan_reuses_capture_and_clicks_during_position_delay(self):
@@ -83,7 +153,7 @@ class ImageDirectSchedulingTests(unittest.TestCase):
         script = ClickScript()
         for idx in range(12):
             script.add_action(ClickAction(ClickType.IMAGE_DIRECT, image_path=str(idx),
-                delay_ms=1000, __max_executions=1))
+                priority_level=1, delay_ms=1000, __max_executions=1))
         for idx in range(2):
             script.add_action(ClickAction(ClickType.POSITION, x=idx, delay_ms=250, __max_executions=1))
 
@@ -133,9 +203,9 @@ class ImageDirectSchedulingTests(unittest.TestCase):
         engine = AutoClicker()
         engine.is_running = True
         action = ClickAction(ClickType.IMAGE_DIRECT, __normal_enabled=False)
-        engine._direct_rows = {0: action}
-        engine._direct_ready = (0, action, time.monotonic(), None, (10, 20), None)
-        engine._direct_wake.set()
+        engine._priority_rows = {0: action}
+        engine._priority_ready = (0, action, time.monotonic(), None, (10, 20), None)
+        engine._priority_wake.set()
         with patch.object(engine, '_execute_image_direct_click') as click:
-            engine._dispatch_direct_match()
+            engine._dispatch_priority_match()
         click.assert_not_called()

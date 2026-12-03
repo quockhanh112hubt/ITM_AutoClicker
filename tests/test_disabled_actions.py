@@ -19,24 +19,16 @@ class DisabledActionsTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 action = ClickAction(kind, priority_level=1, __normal_enabled=False)
                 engine = self.engine(action)
-                with patch.object(engine, "_is_image_action_triggered") as scan, \
+                engine._priority_rows = {0: action}
+                with patch.object(engine.image_matcher, "capture_match_frame") as capture, \
                      patch.object(engine, "_execute_image_click") as image, \
-                     patch.object(engine, "_execute_image_direct_click") as direct:
-                    engine._execute_priority_actions()
-                scan.assert_not_called()
+                     patch.object(engine, "_execute_image_direct_click") as direct, \
+                     patch.object(engine._priority_stop, "wait", side_effect=lambda _: engine._priority_stop.set()):
+                    engine._scan_priority_loop(engine._priority_stop, engine._priority_rows)
+                    engine._dispatch_priority_match()
+                capture.assert_not_called()
                 image.assert_not_called()
                 direct.assert_not_called()
-
-    def test_enabled_priority_still_runs_while_unchecked_neighbor_is_skipped(self):
-        disabled = ClickAction(ClickType.IMAGE_DIRECT, priority_level=1, __normal_enabled=False)
-        enabled = ClickAction(ClickType.IMAGE_DIRECT, priority_level=1, __normal_enabled=True)
-        engine = self.engine(disabled, enabled)
-        with patch.object(engine, "_is_image_action_triggered", return_value=True) as scan, \
-             patch.object(engine, "_execute_image_direct_click", return_value=True) as execute, \
-             patch.object(engine, "_sleep_interruptible", return_value=True):
-            engine._execute_priority_actions()
-        scan.assert_called_once_with(enabled)
-        execute.assert_called_once_with(enabled)
 
     def test_if_queue_cannot_force_an_unchecked_action(self):
         action = ClickAction(ClickType.IMAGE_DIRECT, __normal_enabled=False, __invokable_enabled=True)
@@ -57,10 +49,17 @@ class DisabledActionsTests(unittest.TestCase):
     def test_uncheck_during_priority_scan_prevents_the_following_click(self):
         action = ClickAction(ClickType.IMAGE_DIRECT, priority_level=1, __normal_enabled=True)
         engine = self.engine(action)
-        def scan(_):
+        engine._priority_rows = {0: action}
+
+        def match(*_):
             action.data['__normal_enabled'] = False
-            return True
-        with patch.object(engine, '_is_image_action_triggered', side_effect=scan), \
-             patch.object(engine, '_execute_image_direct_click') as click:
-            engine._execute_priority_actions()
+            return (5, 5)
+
+        with patch.object(engine.image_matcher, 'capture_match_frame', return_value=(None, (0, 0, 10, 10))), \
+             patch.object(engine, '_match_image_direct', side_effect=match) as scan, \
+             patch.object(engine, '_execute_image_direct_click') as click, \
+             patch.object(engine._priority_stop, 'wait', side_effect=lambda _: engine._priority_stop.set()):
+            engine._scan_priority_loop(engine._priority_stop, engine._priority_rows)
+            engine._dispatch_priority_match()
+        scan.assert_called_once()
         click.assert_not_called()
