@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QLineEdit
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit
+from PyQt6.QtGui import QColor, QPixmap
+from PyQt6.QtCore import QPoint
 from PyQt6.QtTest import QTest
 from src.main_window import MainWindow
 from src.config import Config
@@ -21,6 +23,53 @@ from test_unity_profiles import candidate
 
 
 class UnityProfileUITests(unittest.TestCase):
+    def test_image_direct_hotkey_adds_one_capture_then_exits(self):
+        w = self.window
+        w.selected_target_window = Window(123, "Test", "TestWindow")
+        w.script_tree.setCurrentItem(w.script_tree.topLevelItem(0))
+        key = getattr(Key, w.hotkey_bindings["record_image_direct"])
+        with patch.object(w, "_ensure_target_selected", return_value=True), \
+             patch("src.image_recording_manager.ImageRecordingManager._show_region_selector") as overlay, \
+             patch("src.image_recording_manager.ImageMatcher.capture_region", return_value=True), \
+             patch("src.image_recording_manager.ImageConfirmationDialog") as confirmation:
+            w.keyboard_listener.on_press(key)
+            self.app.processEvents()
+            manager = w.image_recording_manager
+            self.assertTrue(manager.is_recording)
+            manager._on_region_selected(20, 30, 60, 70)
+            manager._on_region_selected(20, 30, 60, 70)
+            confirmation.assert_not_called()
+            overlay.assert_called_once()
+            actions = w.script_groups[0]["actions"]
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0]["action"].type, ClickType.IMAGE_DIRECT)
+            self.assertFalse(manager.is_recording)
+            self.assertFalse(w.btn_tool_image_direct.isChecked())
+            w.keyboard_listener.on_release(key)
+
+    def test_double_click_image_column_displays_larger_preview(self):
+        w = self.window
+        path = str(Path(self.temp.name) / "preview.png")
+        pixmap = QPixmap(32, 20)
+        pixmap.fill(QColor("blue"))
+        self.assertTrue(pixmap.save(path))
+        w._add_action_to_selected_branch(ClickAction(ClickType.IMAGE_DIRECT, image_path=path))
+        w.update_table()
+        w.show()
+        tree = w.script_tree
+        row = tree.topLevelItem(0).child(0)
+        self.app.processEvents()
+        x = tree.columnViewportPosition(2) + tree.columnWidth(2) // 2
+        point = QPoint(x, tree.visualItemRect(row).center().y())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.app.processEvents()
+        dialog = next(d for d in w.findChildren(QDialog) if d.windowTitle().startswith("Image preview"))
+        preview = dialog.findChild(QLabel).pixmap()
+        self.assertEqual((preview.width(), preview.height()), (128, 80))
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        self.app.processEvents()
+
     def test_action_tool_hotkeys_toggle_once_per_key_press(self):
         w = self.window
         listener = w.keyboard_listener

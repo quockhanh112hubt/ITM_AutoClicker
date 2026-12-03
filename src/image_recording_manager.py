@@ -51,18 +51,21 @@ class ImageRecordingManager:
         self.image_dialogs = []
         self.target_window: Optional[Window] = None
         self.require_click_position = True
+        self.single_capture = False
         self.key_bindings = key_bindings or {}
         self._waiting_for_click_position = False
         self._waiting_image_path = ""
         self._waiting_region: Optional[tuple[int, int, int, int]] = None
         
-    def start(self, target_window: Optional[Window] = None, require_click_position: bool = True):
+    def start(self, target_window: Optional[Window] = None, require_click_position: bool = True, *,
+              single_capture: bool = False):
         """Start image recording process"""
         self.is_recording = True
         self.recorded_images.clear()
         self.current_image_num = self._get_last_image_index()
         self.target_window = target_window
         self.require_click_position = require_click_position
+        self.single_capture = single_capture
         
         for logical_key, physical_key in self.key_bindings.items():
             self.keyboard_listener.set_binding(logical_key, physical_key)
@@ -189,17 +192,49 @@ class ImageRecordingManager:
                 self._show_region_selector()
             return
         
-        # Show confirmation dialog
-        self._show_confirmation_dialog(image_path, int(x1), int(y1), int(x2), int(y2))
+        if self.single_capture:
+            if self._record_image_only(image_path, x1, y1, x2, y2):
+                self.finish()
+            else:
+                QMessageBox.warning(self.parent, "Image recording failed", "Could not add the captured image to the script.")
+                self._start_next_image()
+        else:
+            self._show_confirmation_dialog(image_path, x1, y1, x2, y2)
     
-    def _show_confirmation_dialog(self, image_path: str, x1: int, y1: int, x2: int, y2: int):
-        """Show dialog to confirm captured image"""
+    def _record_image_only(self, image_path: str, x1: int, y1: int, x2: int, y2: int) -> bool:
         region_window_center = None
         if self.target_window and self.region_selector:
             region_window_center = (
                 (x1 + x2) // 2 - self.region_selector.window_x1_orig,
                 (y1 + y2) // 2 - self.region_selector.window_y1_orig,
             )
+        recorded = {
+            "image_path": image_path,
+            "click_x": None,
+            "click_y": None,
+            "click_client_x": None,
+            "click_client_y": None,
+            "region_x1": x1,
+            "region_y1": y1,
+            "region_x2": x2,
+            "region_y2": y2,
+            "region_window_center": region_window_center,
+            "action_mode": "mouse_click",
+            "mouse_button": "left",
+            "target_hwnd": int(self.target_window.hwnd) if self.target_window else None,
+            "target_title": self.target_window.title if self.target_window else "",
+        }
+        if self.on_image_recorded:
+            try:
+                self.on_image_recorded(recorded, len(self.recorded_images) + 1)
+            except Exception as exc:
+                AppLogger.warning(f"on_image_recorded callback failed: {exc}")
+                return False
+        self.recorded_images.append(recorded)
+        return True
+
+    def _show_confirmation_dialog(self, image_path: str, x1: int, y1: int, x2: int, y2: int):
+        """Show dialog to confirm captured image"""
         # Use non-modal dialog so keyboard listener remains active
         dialog = ImageConfirmationDialog(image_path, parent=self.parent)
 
@@ -212,30 +247,7 @@ class ImageRecordingManager:
                 # Proceed to ask for click position
                 self._show_click_position_dialog(image_path, int(x1), int(y1), int(x2), int(y2))
             else:
-                # Record image-only action (direct click on matched image).
-                recorded = {
-                    "image_path": image_path,
-                    "click_x": None,
-                    "click_y": None,
-                    "click_client_x": None,
-                    "click_client_y": None,
-                    "region_x1": int(x1),
-                    "region_y1": int(y1),
-                    "region_x2": int(x2),
-                    "region_y2": int(y2),
-                    "region_window_center": region_window_center,
-                    "action_mode": "mouse_click",
-                    "mouse_button": "left",
-                    "target_hwnd": int(self.target_window.hwnd) if self.target_window else None,
-                    "target_title": self.target_window.title if self.target_window else ""
-                }
-                self.recorded_images.append(recorded)
-                current_count = len(self.recorded_images)
-                if self.on_image_recorded:
-                    try:
-                        self.on_image_recorded(recorded, current_count)
-                    except Exception as e:
-                        AppLogger.warning(f"on_image_recorded callback failed: {e}")
+                self._record_image_only(image_path, x1, y1, x2, y2)
                 self._start_next_image()
 
         def on_rejected():

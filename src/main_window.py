@@ -975,8 +975,8 @@ class MainWindow(QMainWindow):
         self.btn_tool_image_direct.setMinimumWidth(110)
         self.btn_tool_image_direct.setMinimumHeight(56)
         self.btn_tool_image_direct.setToolTip(
-            "Record IMAGE DIRECT actions.\n"
-            "Program detects image, then clicks directly on image match location."
+            "Select an image region to add an Image Direct action and finish recording.\n"
+            "The action clicks the center of the matching image."
         )
         if self._icons.get("image_direct") and not self._icons.get("image_direct").isNull():
             self.btn_tool_image_direct.setIcon(self._icons.get("image_direct"))
@@ -1844,6 +1844,7 @@ class MainWindow(QMainWindow):
 
                     preview_label = QLabel("-")
                     preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    preview_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                     if action.type in (ClickType.IMAGE, ClickType.IMAGE_DIRECT, ClickType.IMAGE_RECOGNITION):
                         image_path = action.data.get("image_path", "")
                         if image_path and os.path.exists(image_path):
@@ -2483,7 +2484,8 @@ class MainWindow(QMainWindow):
                 target_window = None
         self.image_recording_manager.start(
             target_window=target_window,
-            require_click_position=require_click_position
+            require_click_position=require_click_position,
+            single_capture=image_click_type == ClickType.IMAGE_DIRECT,
         )
         if image_click_type == ClickType.IMAGE:
             mode = "Image Based"
@@ -2534,8 +2536,9 @@ class MainWindow(QMainWindow):
         )
         self._add_action_to_selected_branch(action, self.pending_branch_index)
         self.update_table()
-        mode_label = "image recognition" if is_recognition else "image"
-        self.statusBar.showMessage(f"Recorded {total_count} {mode_label} action(s). Continue selecting, press ESC to finish.")
+        if not is_direct:
+            mode_label = "image recognition" if is_recognition else "image"
+            self.statusBar.showMessage(f"Recorded {total_count} {mode_label} action(s). Continue selecting, press ESC to finish.")
     
     def on_image_recording_complete(self, recorded_images):
         """Handle image recording complete"""
@@ -3384,7 +3387,7 @@ class MainWindow(QMainWindow):
             script.actions[index].data["__invokable_enabled"] = bool(enabled)
 
     def on_script_tree_item_double_clicked(self, item: QTreeWidgetItem, column: int):
-        """Edit names in the tree, or open IF settings from another column."""
+        """Edit names, preview images, or open IF settings."""
         if item is None:
             return
         entry = self._script_tree_entry(item)
@@ -3396,6 +3399,36 @@ class MainWindow(QMainWindow):
             action = entry.get("action")
             if isinstance(action, ClickAction) and action.type == ClickType.IF:
                 self.on_edit_if(item)
+            elif column == 2 and isinstance(action, ClickAction):
+                image_path = action.data.get("image_path")
+                if image_path:
+                    self._show_script_image_preview(image_path, item.text(0))
+
+    def _show_script_image_preview(self, image_path: str, action_name: str):
+        pixmap = QPixmap(image_path)
+        if pixmap.isNull():
+            self.statusBar.showMessage(f"Cannot open image: {os.path.basename(image_path)}")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Image preview — {action_name}")
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._apply_always_on_top_to_dialog(dialog)
+        available = self.screen().availableGeometry()
+        preview = QLabel()
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setPixmap(pixmap.scaled(
+            min(pixmap.width() * 4, int(available.width() * 0.8)),
+            min(pixmap.height() * 4, int(available.height() * 0.75)),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(preview)
+        layout.addWidget(buttons)
+        dialog.open()
 
     def _commit_script_tree_name(self, item, entry, default_name, *, is_branch):
         old_name = str(entry.get("name", default_name))
